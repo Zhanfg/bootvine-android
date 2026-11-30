@@ -568,7 +568,7 @@ fn run_live_boot(module_dir: &Path, config: &Config) {
             if now
                 .checked_sub(finished_mark)
                 .unwrap_or(Duration::ZERO)
-                >= config.timing.keep_final_frame_for
+                >= config.timing.keep_final_frame_for.max(if synth.evidence.has_failures() { Duration::from_secs(5) } else { Duration::from_secs(2) })
             {
                 break;
             }

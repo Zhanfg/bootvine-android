@@ -170,6 +170,8 @@ pub struct Evidence {
     boot_completed: bool,
 }
 impl Evidence {
+    #[must_use]
+    pub fn has_failures(&self) -> bool { !self.failures.is_empty() }
     pub fn observe(&mut self, event: &AndroidEvent) {
         let o = match event {
             AndroidEvent::Evidence(o) => o.clone(),
@@ -207,7 +209,9 @@ impl Evidence {
         };
         let key = (o.group, o.item.clone());
         if self.items.get(&key).is_some_and(|old| old.at > o.at || (old.at == o.at && old.status == o.status)) { return; }
-        if o.status == Status::Starting {
+        if let AndroidEvent::SystemTimingComplete { took, .. } = event {
+            self.durations.insert(key.clone(), *took);
+        } else if o.status == Status::Starting {
             self.durations.remove(&key);
         } else if matches!(o.status, Status::Success | Status::Failed)
             && let Some(old) = self.items.get(&key)
@@ -227,7 +231,7 @@ impl Evidence {
     /// is not a claim that Android init blocks on a module. Only explicit outcomes are done.
     #[must_use]
     pub fn tree_snapshot(&self, rows: u16) -> (BootState, BootProjection) {
-        let framework = self.items.values().any(|o| o.group == Group::Android &&
+        let framework = self.boot_completed || self.items.values().any(|o| o.group == Group::Android &&
             (o.item.starts_with("BootPhase ") || o.detail == "framework start"));
         let phase = if framework { Phase::Host } else { Phase::Initrd };
         let mut state = BootState::new(phase, &android_vocabulary());
@@ -279,7 +283,7 @@ impl Evidence {
             }
             let shown = children.len();
             let label = if entries.is_empty() { format!("{} [UNKNOWN]", group.title()) }
-                else if shown < total { format!("{} ({total}; +{} more)", group.title(), total-shown) }
+                else if shown < total { format!("{} ({total}; +{})", group.title(), total-shown) }
                 else { format!("{} ({total})", group.title()) };
             forest.push(branch(label, children));
             for o in entries {
@@ -288,11 +292,11 @@ impl Evidence {
                     name: unit.clone(), short_name: o.item.clone(), kind: UnitKind::Service,
                     description: None, after: Vec::new(), before: Vec::new(), timeouts: UnitTimeouts::default(),
                 }, Activity::default());
-                state.queue_job(job_id, &unit, JobKind::Unknown, o.at);
+                if o.status != Status::Skipped { state.queue_job(job_id, &unit, JobKind::Unknown, o.at); }
                 match o.status {
                     Status::Success => state.finish_job(job_id, JobResult::Done, o.at),
                     Status::Failed => state.finish_job(job_id, JobResult::Failed, o.at),
-                    Status::Skipped => state.finish_job(job_id, JobResult::Skipped, o.at),
+                    Status::Skipped => {},
                     _ => {}
                 }
                 job_id += 1;
