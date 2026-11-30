@@ -1,0 +1,6 @@
+11-30 00:00:00.000 100 100 I SystemServiceManager: Starting phase 100
+11-30 00:00:00.500 100 100 I SystemServerTiming: StartPackageManagerService
+11-30 00:00:02.000 100 100 I SystemServerTiming: StartPackageManagerService took to complete: 1500ms
+11-30 00:00:02.100 100 100 I VectorModuleManager: Loading module org.example.demo
+11-30 00:00:03.100 100 100 I VectorModuleManager: Loaded module org.example.demo successfully.
+11-30 00:00:04.100 100 100 I SystemServiceManager: Starting phase 550
