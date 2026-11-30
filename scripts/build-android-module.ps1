@@ -11,7 +11,8 @@ $surfaceJar = Join-Path $repoRoot "target\surface-host\bootvine-surface.jar"
 if (Test-Path $surfaceClasses) { Remove-Item -Recurse -Force $surfaceClasses }
 New-Item -ItemType Directory -Force -Path $surfaceClasses | Out-Null
 
-& javac --release 11 -cp $androidJar -d $surfaceClasses (Join-Path $repoRoot "android-surface-host\src\bootvine\SurfaceHost.java")
+$sources = Get-ChildItem (Join-Path $repoRoot "android-surface-host\src\bootvine") -Filter "*.java" | ForEach-Object { $_.FullName }
+& javac --release 11 -cp $androidJar -d $surfaceClasses $sources
 if ($LASTEXITCODE -ne 0) { throw "javac failed with exit code $LASTEXITCODE" }
 
 $compiledClasses = Get-ChildItem -Recurse -Filter "*.class" $surfaceClasses | ForEach-Object { $_.FullName }

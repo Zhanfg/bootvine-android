@@ -22,6 +22,14 @@ if [ -z "$SDK_ROOT" ] && command -v cmd.exe >/dev/null 2>&1; then
   fi
 fi
 
+# Compile both Java sources on Linux; no prebuilt DEX JAR required.
+ANDROID_JAR="$SDK_ROOT/platforms/android-36/android.jar"
+D8="$SDK_ROOT/build-tools/36.0.0/d8"
+mkdir -p target/surface-host/classes
+javac --release 11 -cp "$ANDROID_JAR" -d target/surface-host/classes android-surface-host/src/bootvine/*.java
+mapfile -t CLASSES < <(find target/surface-host/classes -name '*.class' -type f)
+"$D8" --min-api 33 --lib "$ANDROID_JAR" --output target/surface-host/bootvine-surface.jar "${CLASSES[@]}"
+
 NDK_VERSION="${ANDROID_NDK_VERSION:-28.2.13676358}"
 NDK_ROOT="${ANDROID_NDK_ROOT:-$SDK_ROOT/ndk/$NDK_VERSION}"
 if [ -d "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64" ]; then
@@ -75,6 +83,7 @@ mkdir -p "$STAGE/bin" "$STAGE/fonts" "$STAGE/META-INF/com/google/android"
 
 cp packaging/ksu-module/module.prop "$STAGE/module.prop"
 cp packaging/ksu-module/config.toml "$STAGE/config.toml"
+cp packaging/ksu-module/display-columns.conf "$STAGE/display-columns.conf"
 cp packaging/ksu-module/customize.sh "$STAGE/customize.sh"
 cp packaging/ksu-module/post-fs-data.sh "$STAGE/post-fs-data.sh"
 cp packaging/ksu-module/action.sh "$STAGE/action.sh"

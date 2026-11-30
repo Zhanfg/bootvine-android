@@ -94,6 +94,8 @@ impl SurfaceSession {
             .arg("bootvine.SurfaceHost")
             .arg("--font")
             .arg(&font_path)
+            .arg("--columns-file")
+            .arg(module_dir.join("display-columns.conf"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());

@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class SurfaceHost {
     private static final byte[] MAGIC = new byte[]{'B', 'V', 'F', '1'};
     private static final int BOOTVINE_LAYER = 0x400003e8;
-    private static final int TARGET_COLUMNS = 76;
+    private static final int DEFAULT_COLUMNS = 52;
     private static final int FALLBACK_WIDTH = 1080;
     private static final int FALLBACK_HEIGHT = 2376;
     private static final int DISPLAY_POLL_STRIDE = 2;
@@ -529,13 +529,20 @@ public final class SurfaceHost {
         boolean failed = false;
         try {
             String fontPath = null;
+            int targetColumns = DEFAULT_COLUMNS;
             for (int i = 0; i < args.length; i++) {
                 if ("--font".equals(args[i]) && i + 1 < args.length) {
                     fontPath = args[i + 1];
                     i++;
+                } else if ("--columns-file".equals(args[i]) && i + 1 < args.length) {
+                    try (BufferedReader r = new BufferedReader(new java.io.FileReader(args[++i]))) {
+                        targetColumns = GridSizing.parseColumns(r.readLine());
+                    } catch (Exception ignored) {
+                        targetColumns = DEFAULT_COLUMNS;
+                    }
                 }
             }
-            System.err.println("[SurfaceHost] starting, font=" + fontPath);
+            System.err.println("[SurfaceHost] starting, columns=" + targetColumns);
 
             if (Looper.getMainLooper() == null) {
                 Looper.prepareMainLooper();
@@ -558,6 +565,8 @@ public final class SurfaceHost {
             final int baseHeight = display.height;
             int renderWidth = baseWidth;
             int renderHeight = baseHeight;
+            int modeWidth = baseWidth;
+            int modeHeight = baseHeight;
 
             Typeface regularFace = loadMonospaceFont(fontPath);
             Typeface boldFace = null;
@@ -568,13 +577,10 @@ public final class SurfaceHost {
                 }
             }
 
-            int padX = Math.max(24, baseWidth / 36);
-            int padTop = Math.max(80, baseHeight / 25);
-            int padBottom = Math.max(48, baseHeight / 36);
-            int usableWidth = Math.max(320, baseWidth - padX * 2);
-            int usableHeight = Math.max(480, baseHeight - padTop - padBottom);
-
-            float targetCellWidth = (float) usableWidth / (float) TARGET_COLUMNS;
+            GridSizing layout = new GridSizing(baseWidth, baseHeight, targetColumns);
+            int padTop = layout.padTop;
+            int usableHeight = layout.usableHeight;
+            float targetCellWidth = layout.cellWidth;
             Paint regularPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
             if (regularFace != null) {
                 regularPaint.setTypeface(regularFace);
@@ -588,13 +594,14 @@ public final class SurfaceHost {
             }
 
             Paint.FontMetrics fm = regularPaint.getFontMetrics();
-            int cellW = Math.max(8, Math.round(regularPaint.measureText("M")));
-            int cellH = Math.max(14, Math.round((fm.descent - fm.ascent) * 1.04f));
+            float cellW = targetCellWidth;
+            int cellH = Math.max(1, (int)Math.ceil((fm.descent - fm.ascent) * 1.12f));
             float baselineOffset = -fm.ascent + (cellH - (fm.descent - fm.ascent)) * 0.5f;
 
-            int cols = Math.max(48, usableWidth / cellW);
-            int rows = Math.max(24, usableHeight / cellH);
-            int originX = (baseWidth - cols * cellW) / 2;
+            int cols = targetColumns;
+            int rows = usableHeight / cellH;
+            if (rows < 20) throw new IllegalStateException("display too short for selected grid");
+            float originX = (baseWidth - cols * cellW) / 2f;
             int originY = padTop + Math.max(0, (usableHeight - rows * cellH) / 4);
 
             boolean nerdSupported = false;
@@ -665,6 +672,9 @@ public final class SurfaceHost {
                 int fullClear = in.readUnsignedByte();
                 int dirtyCount = in.readInt();
 
+                if (pktCols != cols || pktRows != rows || dirtyCount < 0 || dirtyCount > totalCells) {
+                    throw new IllegalStateException("invalid frame dimensions or cell count");
+                }
                 if (fullClear != 0) {
                     Arrays.fill(gridBg, 0xFF000000);
                     Arrays.fill(gridBold, false);
@@ -704,32 +714,36 @@ public final class SurfaceHost {
                 if (frameCount == 1 || frameCount % DISPLAY_POLL_STRIDE == 0) {
                     DisplayMetricsInfo curDisplay = queryActiveDisplaySize(false);
                     if (curDisplay != null
-                            && (curDisplay.width != renderWidth || curDisplay.height != renderHeight)) {
+                            && (curDisplay.width != modeWidth || curDisplay.height != modeHeight)) {
                         int newW = curDisplay.width;
                         int newH = curDisplay.height;
+                        Bitmap resized = null;
                         try {
+                            // Allocate before changing BLAST; keep the old buffer on failure.
+                            resized = Bitmap.createBitmap(newW, newH, Bitmap.Config.ARGB_8888);
                             invokeMethod(
                                     overlay.blastBufferQueue,
                                     "update",
                                     new Class<?>[]{SurfaceControl.class, int.class, int.class, int.class},
                                     new Object[]{overlay.surfaceControl, newW, newH, PixelFormat.RGBA_8888});
-                            Bitmap resized = Bitmap.createBitmap(newW, newH, Bitmap.Config.ARGB_8888);
-                            if (offscreen != null) {
-                                offscreen.recycle();
-                            }
+                            Bitmap old = offscreen;
                             offscreen = resized;
+                            resized = null;
                             offscreenCanvas = new Canvas(offscreen);
+                            old.recycle();
                             renderWidth = newW;
                             renderHeight = newH;
-                            System.err.println("[SurfaceHost] resized BLAST buffer -> " + newW + "x" + newH
-                                    + " (base " + baseWidth + "x" + baseHeight + ")");
+                            applyDisplayScaleMatrix(overlay.surfaceControl, newW, newH, newW, newH);
+                            System.err.println("[SurfaceHost] resized BLAST buffer -> " + newW + "x" + newH);
                         } catch (Throwable resizeErr) {
+                            if (resized != null) resized.recycle();
+                            // Scale only in compositor: raster dimensions remain unchanged.
                             System.err.println("[SurfaceHost] BLAST update fallback to setMatrix: " + resizeErr);
-                            renderWidth = newW;
-                            renderHeight = newH;
                             applyDisplayScaleMatrix(
-                                    overlay.surfaceControl, baseWidth, baseHeight, renderWidth, renderHeight);
+                                    overlay.surfaceControl, renderWidth, renderHeight, newW, newH);
                         }
+                        modeWidth = newW;
+                        modeHeight = newH;
                     }
                 }
 
@@ -746,7 +760,7 @@ public final class SurfaceHost {
                     for (int col = 0; col < cols; col++) {
                         int bgColor = gridBg[rowBase + col];
                         if (bgColor != 0xFF000000) {
-                            int px = originX + col * cellW;
+                            float px = originX + col * cellW;
                             bgPaint.setColor(bgColor);
                             offscreenCanvas.drawRect(px, py, px + cellW, py + cellH, bgPaint);
                         }
@@ -759,7 +773,7 @@ public final class SurfaceHost {
                         int idx = rowBase + col;
                         String symbol = gridSym[idx];
                         if (symbol != null) {
-                            int px = originX + col * cellW;
+                            float px = originX + col * cellW;
                             Paint textPaint = gridBold[idx] ? boldPaint : regularPaint;
                             textPaint.setColor(gridFg[idx]);
                             offscreenCanvas.drawText(symbol, px, baselineY, textPaint);
