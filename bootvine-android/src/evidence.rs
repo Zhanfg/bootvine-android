@@ -1,0 +1,252 @@
+//! Android-specific observations. No dependency edges or success inferred from boot completion.
+use std::{collections::BTreeMap, time::Duration};
+use ratatui_core::{buffer::Buffer, style::{Color, Style}};
+use crate::boot_events::AndroidEvent;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group { KernelSu, Modules, Kpm, Lsp, Ui, Android }
+impl Group {
+    const ALL: [Self; 6] = [Self::KernelSu, Self::Modules, Self::Kpm, Self::Lsp, Self::Ui, Self::Android];
+    fn title(self) -> &'static str {
+        match self { Self::KernelSu => "KERNELSU CORE", Self::Modules => "KSU MODULES", Self::Kpm => "KPM", Self::Lsp => "LSPOSED / VECTOR", Self::Ui => "SYSTEM UI", Self::Android => "ANDROID INIT / FRAMEWORK" }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status { Detected, Starting, Observed, Success, Failed, Skipped }
+impl Status {
+    fn label(self) -> &'static str {
+        match self { Self::Detected => "FOUND", Self::Starting => "START", Self::Observed => "SEEN", Self::Success => "OK", Self::Failed => "FAIL", Self::Skipped => "SKIP" }
+    }
+    fn color(self) -> Color {
+        match self { Self::Failed => Color::LightRed, Self::Success => Color::LightGreen, Self::Starting => Color::Yellow, Self::Observed => Color::LightCyan, Self::Detected | Self::Skipped => Color::Gray }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Observation {
+    pub group: Group,
+    pub item: String,
+    pub status: Status,
+    pub at: Duration,
+    pub source: &'static str,
+    pub detail: String,
+}
+fn obs(group: Group, item: &str, status: Status, at: Duration, source: &'static str, detail: &str) -> Observation {
+    Observation { group, item: item.to_owned(), status, at, source, detail: detail.to_owned() }
+}
+/// Restrict identifiers; do not emit arbitrary command arguments, paths or raw private logs.
+fn identifier(raw: &str) -> Option<&str> {
+    let id = raw.split_whitespace().next()?.trim_matches(|c: char| c == ',' || c == ':' || c == '\'');
+    (!id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))).then_some(id)
+}
+fn script_identity(raw: &str) -> Option<String> {
+    let tail = raw.strip_prefix("/data/adb/modules/")?;
+    let (id, script) = tail.split_once('/')?;
+    let id = identifier(id)?;
+    if !matches!(script, "post-fs-data.sh" | "post-mount.sh" | "service.sh" | "boot-completed.sh") { return None; }
+    Some(format!("{id}/{script}"))
+}
+#[must_use]
+pub fn kernel(at: Duration, message: &str) -> Option<Observation> {
+    // KernelPatch's named loading marker is an attempt, never proof of success.
+    if let Some(rest) = message.split_once("loading kpm: ").map(|(_, r)| r) {
+        let id = identifier(rest)?;
+        return Some(obs(Group::Kpm, id, Status::Starting, at, "kmsg", "loader reported attempt"));
+    }
+    if let Some(rest) = message.strip_prefix("init: Service '")
+        && let Some((name, suffix)) = rest.split_once("' (pid ")
+        && let Some((_, signal)) = suffix.split_once(") received signal ")
+    {
+        let name = identifier(name)?;
+        let signal = signal.split_whitespace().next()?.parse::<u32>().ok()?;
+        return Some(obs(native_group(name), name, Status::Failed, at, "kmsg", &format!("signal {signal}")));
+    }
+    None
+}
+fn native_group(name: &str) -> Group {
+    if matches!(name, "surfaceflinger" | "bootanim" | "systemui") { Group::Ui }
+    else { Group::Android }
+}
+#[must_use]
+pub fn logcat(at: Duration, pid: u32, level: &str, tag: &str, message: &str) -> Option<Observation> {
+    if matches!(tag, "ksud" | "KernelSU" | "ksu") {
+        for (prefix, status, detail) in [
+            ("exec ", Status::Starting, "script execution announced"),
+            ("Timed out waiting for script: ", Status::Failed, "script wait timed out"),
+        ] {
+            if let Some(rest) = message.strip_prefix(prefix)
+                && let Some(id) = script_identity(rest)
+            { return Some(obs(Group::Modules, &id, status, at, "logcat", detail)); }
+        }
+        if let Some(rest) = message.strip_suffix(" is not executable, skip")
+            && let Some(id) = script_identity(rest)
+        { return Some(obs(Group::Modules, &id, Status::Skipped, at, "logcat", "not executable")); }
+    }
+    if matches!(tag, "LSPosed" | "LSPosed-Bridge" | "LSPosedService" | "VectorModuleManager" | "VectorLegacyBridge") {
+        let (rest, status) = if let Some(rest) = message.strip_prefix("Loading module ") { (rest, Status::Starting) }
+        else if let Some(rest) = message.strip_prefix("Loaded module ").and_then(|r| r.strip_suffix(" successfully." ).or_else(|| r.strip_suffix(" successfully"))) { (rest, Status::Success) }
+        else if let Some(rest) = message.strip_prefix("Failed to load module ") { (rest, Status::Failed) }
+        else { return None; };
+        let id = identifier(rest)?;
+        // Scope by process: one process succeeding cannot certify all scopes.
+        return Some(obs(Group::Lsp, &format!("{id}@{pid}"), status, at, "logcat", "process-scoped module event"));
+    }
+    if tag == "wm_boot_animation_done" {
+        return Some(obs(Group::Ui, "boot animation", Status::Observed, at, "events", "animation finished event"));
+    }
+    if tag == "ActivityTaskManager" && message.contains("enableScreenAfterBoot") {
+        return Some(obs(Group::Ui, "screen enable", Status::Observed, at, "logcat", "screen enable event"));
+    }
+    if tag == "ActivityManager" {
+        if let Some(rest) = message.strip_prefix("Start proc ")
+            && let Some((_, process)) = rest.split_once(':')
+            && let Some(name) = process.split('/').next()
+            && name == "com.android.systemui"
+        { return Some(obs(Group::Ui, "SystemUI", Status::Starting, at, "logcat", "process start")); }
+        if let Some(rest) = message.strip_prefix("Process com.android.systemui ")
+            && rest.contains("has died")
+        { return Some(obs(Group::Ui, "SystemUI", Status::Failed, at, "logcat", "process died")); }
+    }
+    if tag == "SystemUI" && matches!(level, "E" | "F") {
+        // Severity alone is not a startup failure. Keep only an explicit failure marker.
+        if message.starts_with("Failed to start") {
+            return Some(obs(Group::Ui, "SystemUI", Status::Failed, at, "logcat", "reported startup failure"));
+        }
+    }
+    None
+}
+#[derive(Default)]
+pub struct Evidence {
+    items: BTreeMap<(Group, String), Observation>,
+    failures: Vec<Observation>,
+    boot_completed: bool,
+}
+impl Evidence {
+    pub fn observe(&mut self, event: &AndroidEvent) {
+        let o = match event {
+            AndroidEvent::Evidence(o) => o.clone(),
+            AndroidEvent::KernelSuReady { at, .. } => obs(Group::KernelSu, "kernel driver", Status::Success, *at, "kmsg", "initialization reported"),
+            AndroidEvent::KsudExec { at, pid } => obs(Group::KernelSu, &format!("ksud PID {pid}"), Status::Observed, *at, "kmsg", "execution observed"),
+            AndroidEvent::ModuleDiscovered { id, .. } => obs(Group::Modules, id, Status::Detected, Duration::ZERO, "inventory", "installed and enabled; execution unknown"),
+            AndroidEvent::NativeServiceStarting { at, name } => obs(native_group(name), name, Status::Starting, *at, "kmsg", "init start"),
+            AndroidEvent::NativeServiceStarted { at, name, .. } => obs(native_group(name), name, Status::Observed, *at, "kmsg", "PID started; readiness unknown"),
+            AndroidEvent::NativeServiceExited { at, name, status, oneshot, .. } => {
+                let result = if *status != 0 { Status::Failed } else if *oneshot { Status::Success } else { Status::Observed };
+                obs(native_group(name), name, result, *at, "kmsg", &format!("exit status {status}"))
+            },
+            AndroidEvent::BoottimeProperty { service, started_at } => obs(native_group(service), service, Status::Observed, *started_at, "property", "start timestamp only"),
+            AndroidEvent::InitStage { at, stage } => obs(Group::Android, &format!("init {stage}"), Status::Observed, *at, "kmsg", "stage started"),
+            AndroidEvent::InitAction { at, action } => obs(Group::Android, action, Status::Observed, *at, "kmsg", "init action"),
+            AndroidEvent::BootPhase { at, phase } => obs(Group::Android, &format!("BootPhase {phase}"), Status::Observed, *at, "logcat", "phase start"),
+            AndroidEvent::PhoenixStage { at, stage, .. } => obs(Group::Android, stage.strip_prefix("STAGE_ANDROID_").or_else(|| stage.strip_prefix("STAGE_NATIVE_")).unwrap_or(stage), Status::Observed, *at, "phoenix", "vendor milestone"),
+            AndroidEvent::SystemServiceStarting { at, class_name, .. } => obs(Group::Android, class_name.rsplit('.').next().unwrap_or(class_name), Status::Starting, *at, "logcat", "framework start"),
+            AndroidEvent::SystemTimingBegin { at, tag, .. } => {
+                let Some(tag) = identifier(tag) else { return; };
+                obs(Group::Android, tag, Status::Starting, *at, "logcat", "timing begin")
+            },
+            AndroidEvent::SystemTimingComplete { at, tag, took, .. } => {
+                let Some(tag) = identifier(tag) else { return; };
+                obs(Group::Android, tag, Status::Success, *at, "logcat", &format!("{} ms reported", took.as_millis()))
+            },
+            AndroidEvent::SystemFailure { at, unit, .. } => {
+                let Some(unit) = identifier(unit) else { return; };
+                obs(Group::Android, unit, Status::Failed, *at, "logcat", "framework startup failure")
+            },
+            AndroidEvent::BootCompleted { at } => {
+                self.boot_completed = true;
+                obs(Group::Android, "boot completed", Status::Success, *at, "boot", "completion reported")
+            },
+        };
+        let key = (o.group, o.item.clone());
+        if self.items.get(&key).is_some_and(|old| old.at > o.at || (old.at == o.at && old.status == o.status)) { return; }
+        if o.status == Status::Failed {
+            if self.failures.len() == 64 { self.failures.remove(0); }
+            self.failures.push(o.clone());
+        }
+        if self.items.len() < 2048 || self.items.contains_key(&key) { self.items.insert(key, o); }
+    }
+
+    /// Render group coverage even when no logger is available; bounded display, newest faults first.
+    pub fn render(&self, buf: &mut Buffer, now: Duration) {
+        let width = usize::from(buf.area.width);
+        let height = buf.area.height;
+        let mut y = 0u16;
+        let mut line = |text: &str, color: Color| {
+            if y < height {
+                buf.set_stringn(0, y, text, width, Style::default().fg(color));
+                y += 1;
+            }
+        };
+        line(&format!("ANDROID BOOT  {:.2}s", now.as_secs_f64()), Color::White);
+        line(if self.boot_completed { "Boot complete | unconfirmed != OK" } else { "Live evidence | unconfirmed != OK" }, Color::Gray);
+        for f in self.failures.iter().rev().take(3) {
+            line(&format!("FAIL {} @ {:.2}s [{}]", f.item, f.at.as_secs_f64(), f.source), Color::LightRed);
+            line(&f.detail, Color::LightRed);
+        }
+        for group in Group::ALL {
+            let mut entries: Vec<&Observation> = self.items.values().filter(|o| o.group == group).collect();
+            entries.sort_by(|a,b| b.at.cmp(&a.at).then_with(|| a.item.cmp(&b.item)));
+            let limit = if group == Group::Modules { 4 } else { 2 };
+            line(&format!("-- {} ({})", group.title(), entries.len()), Color::LightBlue);
+            if entries.is_empty() { line("  UNKNOWN / no event observed", Color::Gray); }
+            for o in entries.iter().take(limit) {
+                line(&format!("{} {} {:.2}s", o.status.label(), o.item, o.at.as_secs_f64()), o.status.color());
+            }
+            if entries.len() > limit { line(&format!("  +{} more observed", entries.len()-limit), Color::Gray); }
+        }
+    }
+
+    #[must_use]
+    pub fn report(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for group in Group::ALL {
+            let _ = writeln!(out, "\n{}", group.title());
+            for o in self.items.values().filter(|o| o.group == group) {
+                let _ = writeln!(out, "{}\t{:.3}s\t{}\t{}\t{}", o.status.label(), o.at.as_secs_f64(), o.item, o.source, o.detail);
+            }
+        }
+        for o in &self.failures {
+            let _ = writeln!(out, "FAILURE\t{:.3}s\t{}\t{}\t{}", o.at.as_secs_f64(), o.item, o.source, o.detail);
+        }
+        out
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn installed_is_not_loaded() {
+        let mut e = Evidence::default();
+        e.observe(&AndroidEvent::ModuleDiscovered { id: "demo".into(), name: "Demo".into() });
+        e.observe(&AndroidEvent::BootCompleted { at: Duration::from_secs(10) });
+        assert!(e.report().contains("FOUND\t0.000s\tdemo"));
+        assert!(!e.report().contains("OK\t0.000s\tdemo"));
+    }
+    #[test] fn script_start_and_timeout() {
+        let at = Duration::from_secs(3);
+        let o = logcat(at, 1, "I", "ksud", "exec /data/adb/modules/demo/service.sh").unwrap();
+        assert_eq!(o.status, Status::Starting);
+        let f = logcat(at, 1, "W", "ksud", "Timed out waiting for script: /data/adb/modules/demo/service.sh").unwrap();
+        assert_eq!(f.status, Status::Failed);
+        assert!(logcat(at, 1, "I", "ksud", "exec /data/adb/modules/demo/service.sh secret").is_none());
+    }
+    #[test] fn lsp_scopes_and_kpm_attempt() {
+        let at = Duration::from_secs(3);
+        let a = logcat(at, 42, "D", "VectorModuleManager", "Loading module org.demo").unwrap();
+        let b = logcat(at, 43, "D", "VectorModuleManager", "Loaded module org.demo successfully.").unwrap();
+        assert_ne!(a.item, b.item);
+        assert_eq!(a.status, Status::Starting);
+        assert_eq!(b.status, Status::Success);
+        assert_eq!(kernel(at, "loading kpm: demo, version: 1").unwrap().status, Status::Starting);
+    }
+    #[test] fn boot_animation_is_not_boot_completed() {
+        let a = logcat(Duration::ZERO, 1, "I", "wm_boot_animation_done", "1").unwrap();
+        assert_eq!(a.status, Status::Observed);
+    }
+    #[test] fn failure_remains_after_restart() {
+        let mut e = Evidence::default();
+        let at = Duration::from_secs(2);
+        e.observe(&AndroidEvent::NativeServiceExited { at, name: "surfaceflinger".into(), pid: 1, status: 1, oneshot: false, took: None });
+        e.observe(&AndroidEvent::NativeServiceStarted { at: at + Duration::from_secs(1), name: "surfaceflinger".into(), pid: 2 });
+        assert!(e.report().contains("FAILURE\t2.000s\tsurfaceflinger"));
+    }
+}

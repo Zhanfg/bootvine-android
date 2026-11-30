@@ -1,6 +1,6 @@
 id=bootvine
 name=Bootvine for Android
-version=v0.1.3
-versionCode=103
+version=v0.2.0
+versionCode=200
 author=bootvine-android
 description=Structured service-tree, failure panel & slow-service timeline boot visualizer (mountless, pure-black SurfaceControl)

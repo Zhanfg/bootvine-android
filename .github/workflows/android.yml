@@ -16,6 +16,8 @@ jobs:
           javac -d /tmp/grid android-surface-host/src/bootvine/GridSizing.java android-surface-host/tests/bootvine/GridSizingTest.java
           java -ea -cp /tmp/grid bootvine.GridSizingTest
       - uses: android-actions/setup-android@v3
+        with:
+          packages: ""
       - name: SDK and NDK
         run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
       - name: Rust target

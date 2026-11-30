@@ -25,11 +25,9 @@ use bootvine_android::{
 };
 use bootvine_screen::{
     boot_model::{BootState, Phase, boot_origin::BootOrigin},
-    boot_view::{BootView, console_palette::ConsolePalette, project_boot},
     screen_settings::{
         color_scheme::ColorChoice,
         config_file::{Config, Timing},
-        font_glyphs::Glyphs,
     },
 };
 use clap::{Parser, ValueEnum};
@@ -39,7 +37,7 @@ use rustix::{
     io::{Errno, read},
 };
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const SURFACEFLINGER_POLL: Duration = Duration::from_millis(80);
 const SURFACEFLINGER_FALLBACK_SETTLE: Duration = Duration::from_millis(2500);
 const SURFACE_RETRY_DELAY: Duration = Duration::from_millis(200);
@@ -215,10 +213,7 @@ fn discover_enabled_ksu_modules(modules_root: &Path) -> Vec<AndroidEvent> {
         {
             continue;
         }
-        let has_scripts = dir.join("post-fs-data.sh").exists() || dir.join("service.sh").exists();
-        if !has_scripts {
-            continue;
-        }
+
         let prop_text = fs::read_to_string(dir.join("module.prop")).unwrap_or_default();
         let name = prop_text
             .lines()
@@ -361,38 +356,14 @@ fn wait_for_surfaceflinger_ready(deadline: Duration) -> bool {
 }
 
 fn render_frame_buffer(
-    state: &BootState,
-    origin: &BootOrigin,
-    config: &Config,
-    glyphs: &Glyphs,
+    synth: &AndroidBootSynthesizer,
     now: Duration,
     cols: u16,
     rows: u16,
 ) -> Buffer {
-    let area = Rect::new(0, 0, cols, rows);
-    let mut buffer = Buffer::empty(area);
-    let projection = project_boot(state, &config.timing, now);
-    let colors = config.colors.resolved(ConsolePalette::TrueColorTerminal);
-    let view = BootView {
-        state,
-        projection: &projection,
-        colors,
-        timing: &config.timing,
-        glyphs,
-        now,
-        origin,
-        password_prompt: None,
-    };
-    view.render(area, &mut buffer);
+    let mut buffer = Buffer::empty(Rect::new(0, 0, cols, rows));
+    synth.evidence.render(&mut buffer, now);
     buffer
-}
-
-fn glyphs_for(nerd_icons: bool) -> Glyphs {
-    if nerd_icons {
-        Glyphs::fitting(|_| true)
-    } else {
-        Glyphs::default()
-    }
 }
 
 fn read_origin_from_system(props_text: &str) -> BootOrigin {
@@ -483,7 +454,7 @@ fn pump_live_boot_events(
         }
         if !state.is_complete() && is_sys_boot_completed() {
             log_live_milestone("detected sys.boot_completed=1");
-            for change in synth.finish_boot(now) {
+            for change in synth.ingest(AndroidEvent::BootCompleted { at: now }) {
                 state.apply(change);
             }
         }
@@ -524,7 +495,7 @@ fn run_live_boot(module_dir: &Path, config: &Config) {
         .checked_add(MAX_LIVE_RUNTIME)
         .unwrap_or(MAX_LIVE_RUNTIME);
 
-    let (mut state, mut synth, origin, mut seen_phoenix) = initialize_live_boot_state();
+    let (mut state, mut synth, _origin, mut seen_phoenix) = initialize_live_boot_state();
     let (tx, rx): (Sender<AndroidEvent>, Receiver<AndroidEvent>) = mpsc::channel();
     spawn_live_kmsg_watcher(tx.clone());
     spawn_live_logcat_watcher(tx);
@@ -581,12 +552,8 @@ fn run_live_boot(module_dir: &Path, config: &Config) {
         }
 
         if let Some(active_surface) = surface.as_mut() {
-            let glyphs = glyphs_for(active_surface.nerd_icons);
             let current_buffer = render_frame_buffer(
-                &state,
-                &origin,
-                config,
-                &glyphs,
+                &synth,
                 now,
                 active_surface.cols,
                 active_surface.rows,
@@ -630,7 +597,7 @@ fn collect_recorded_boot_events(root_prefix: &Path) -> (BootOrigin, Vec<AndroidE
     let origin = extract_boot_origin(&props_text, uname_text.trim());
     let mut modules = discover_enabled_ksu_modules(&joined("data/adb/modules"));
     let mut timed_events: Vec<AndroidEvent> =
-        parse_boottime_properties(&props_text, Duration::from_secs(25));
+        parse_boottime_properties(&props_text, Duration::from_secs(90));
 
     let dmesg_text = fs::read_to_string(joined("data/adb/ksu/log/dmesg.log"))
         .unwrap_or_else(|_| run_command_stdout("/system/bin/dmesg", &[]));
@@ -638,7 +605,7 @@ fn collect_recorded_boot_events(root_prefix: &Path) -> (BootOrigin, Vec<AndroidE
         if let Some(event) = parse_kmsg_or_dmesg_line(line)
             && event
                 .timestamp()
-                .is_some_and(|ts| ts <= Duration::from_secs(25))
+                .is_some_and(|ts| ts <= Duration::from_secs(90))
         {
             timed_events.push(event);
         }
@@ -655,7 +622,7 @@ fn collect_recorded_boot_events(root_prefix: &Path) -> (BootOrigin, Vec<AndroidE
                 }
                 if event
                     .timestamp()
-                    .is_some_and(|ts| ts <= Duration::from_secs(25))
+                    .is_some_and(|ts| ts <= Duration::from_secs(90))
                 {
                     timed_events.push(event);
                 }
@@ -684,19 +651,12 @@ fn collect_recorded_boot_events(root_prefix: &Path) -> (BootOrigin, Vec<AndroidE
         .unwrap_or(Duration::from_secs(18))
         .max(Duration::from_secs(12));
 
-    if !timed_events
-        .iter()
-        .any(|ev| matches!(ev, AndroidEvent::BootCompleted { .. }))
-    {
-        timed_events.push(AndroidEvent::BootCompleted { at: max_ts });
-    }
-
     modules.extend(timed_events);
     (origin, modules, max_ts)
 }
 
 fn run_preview(module_dir: &Path, root_prefix: &Path, config: &Config) -> io::Result<()> {
-    let (origin, events, end_boot_ts) = collect_recorded_boot_events(root_prefix);
+    let (_origin, events, end_boot_ts) = collect_recorded_boot_events(root_prefix);
     let vocabulary = android_vocabulary();
     let mut state = BootState::new(Phase::Initrd, &vocabulary);
     let mut synth = AndroidBootSynthesizer::new();
@@ -705,7 +665,6 @@ fn run_preview(module_dir: &Path, root_prefix: &Path, config: &Config) -> io::Re
     }
 
     let mut surface = SurfaceSession::spawn(module_dir)?;
-    let glyphs = glyphs_for(surface.nerd_icons);
     let mut previous_buffer: Option<Buffer> = None;
 
     let mut cursor = 0usize;
@@ -746,10 +705,7 @@ fn run_preview(module_dir: &Path, root_prefix: &Path, config: &Config) -> io::Re
 
         let display_now = simulated_now.min(end_boot_ts);
         let current_buffer = render_frame_buffer(
-            &state,
-            &origin,
-            config,
-            &glyphs,
+            &synth,
             display_now,
             surface.cols,
             surface.rows,
@@ -775,8 +731,8 @@ fn run_preview(module_dir: &Path, root_prefix: &Path, config: &Config) -> io::Re
     Ok(())
 }
 
-fn dump_text_snapshot(root_prefix: &Path, config: &Config) -> io::Result<()> {
-    let (origin, events, end_boot_ts) = collect_recorded_boot_events(root_prefix);
+fn dump_text_snapshot(root_prefix: &Path, _config: &Config) -> io::Result<()> {
+    let (_origin, events, end_boot_ts) = collect_recorded_boot_events(root_prefix);
     let vocabulary = android_vocabulary();
     let mut state = BootState::new(Phase::Initrd, &vocabulary);
     let mut synth = AndroidBootSynthesizer::new();
@@ -789,10 +745,7 @@ fn dump_text_snapshot(root_prefix: &Path, config: &Config) -> io::Result<()> {
         }
     }
     let buffer = render_frame_buffer(
-        &state,
-        &origin,
-        config,
-        &Glyphs::default(),
+        &synth,
         end_boot_ts,
         DEFAULT_COLUMNS,
         40,
@@ -807,6 +760,7 @@ fn dump_text_snapshot(root_prefix: &Path, config: &Config) -> io::Result<()> {
         }
         writeln!(stdout, "{}", line.trim_end())?;
     }
+    writeln!(stdout, "{}", synth.evidence.report())?;
     Ok(())
 }
 

@@ -6,3 +6,5 @@ pub mod boot_events;
 pub mod frame_protocol;
 pub mod monotonic_clock;
 pub mod synthesizer;
+
+pub mod evidence;

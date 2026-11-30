@@ -4,6 +4,7 @@ use bootvine_screen::boot_model::boot_origin::BootOrigin;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AndroidEvent {
+    Evidence(crate::evidence::Observation),
     KernelSuReady {
         at: Duration,
         version: String,
@@ -85,6 +86,7 @@ impl AndroidEvent {
     #[must_use]
     pub fn timestamp(&self) -> Option<Duration> {
         match self {
+            Self::Evidence(o) => Some(o.at),
             Self::KernelSuReady { at, .. }
             | Self::InitStage { at, .. }
             | Self::InitAction { at, .. }
@@ -171,6 +173,7 @@ pub fn parse_kmsg_or_dmesg_line(line: &str) -> Option<AndroidEvent> {
         let pid = pid_str.trim().parse().inspect_err(|_| ()).ok()?;
         return Some(AndroidEvent::KsudExec { at, pid });
     }
+    if let Some(o) = crate::evidence::kernel(at, msg) { return Some(AndroidEvent::Evidence(o)); }
     let init_msg = msg.strip_prefix("init: ")?;
     if let Some(rest) = init_msg.strip_prefix("init ")
         && let Some(stage) = rest.strip_suffix(" stage started!")
@@ -293,7 +296,8 @@ pub fn parse_monotonic_logcat_line(line: &str) -> Option<AndroidEvent> {
     let tid_str = tokens[tokens.len().checked_sub(3)?];
     let tid: u32 = tid_str.parse().unwrap_or(0);
     let message = message_raw.trim();
-    parse_logcat_payload(at, tid, level, tag, message)
+    let pid = tokens[tokens.len().checked_sub(4)?].parse().unwrap_or(0);
+    crate::evidence::logcat(at, pid, level, tag, message).map(AndroidEvent::Evidence).or_else(|| parse_logcat_payload(at, tid, level, tag, message))
 }
 
 #[must_use]
@@ -434,9 +438,7 @@ fn parse_logcat_payload(
             log_line: message.to_owned(),
         });
     }
-    if tag == "wm_boot_animation_done" || (tag == "ActivityTaskManager" && message.contains("enableScreenAfterBoot")) {
-        return Some(AndroidEvent::BootCompleted { at });
-    }
+
     None
 }
 

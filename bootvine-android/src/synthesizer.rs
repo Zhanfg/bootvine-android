@@ -65,6 +65,7 @@ struct OpenTimingStep {
 }
 
 pub struct AndroidBootSynthesizer {
+    pub evidence: crate::evidence::Evidence,
     stage: SynthStage,
     next_job_id: u32,
     nodes: HashMap<String, TrackedNode>,
@@ -85,6 +86,7 @@ impl AndroidBootSynthesizer {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            evidence: crate::evidence::Evidence::default(),
             stage: SynthStage::StageOneInit,
             next_job_id: 1,
             nodes: HashMap::new(),
@@ -117,10 +119,12 @@ impl AndroidBootSynthesizer {
     }
 
     pub fn ingest(&mut self, event: AndroidEvent) -> Vec<BootChange> {
+        self.evidence.observe(&event);
         if self.stage == SynthStage::Completed {
             return Vec::new();
         }
         match event {
+            AndroidEvent::Evidence(_) => Vec::new(),
             AndroidEvent::ModuleDiscovered { id, name } => {
                 self.discovered_modules.push((id, name));
                 Vec::new()
