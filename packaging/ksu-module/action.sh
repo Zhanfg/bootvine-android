@@ -4,7 +4,7 @@ echo "=========================================="
 echo " Bootvine for Android - Live Boot Preview"
 echo "=========================================="
 echo "- Replaying recorded boot tree & timeline on pure-black Surface..."
-echo "- Display will automatically close in ~9 seconds."
+echo "- Real-time replay; final frame held for at least 5 seconds."
 chmod 0755 "$MODDIR/bin/bootvine-android" 2>/dev/null
 "$MODDIR/bin/bootvine-android" --mode preview --module-dir "$MODDIR"
 status=$?

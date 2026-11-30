@@ -9,6 +9,7 @@ use bootvine_screen::boot_model::{
 };
 
 use crate::{
+    evidence::Evidence,
     android_vocabulary::{
         EARLY_MOUNT_TARGET, KSU_MODULES_TARGET, NATIVE_CORE_TARGET, PHASE_100_TARGET,
         PHASE_200_TARGET, PHASE_500_TARGET, PHASE_550_TARGET, PHASE_600_TARGET, PHASE_1000_TARGET,
@@ -65,7 +66,7 @@ struct OpenTimingStep {
 }
 
 pub struct AndroidBootSynthesizer {
-    pub evidence: crate::evidence::Evidence,
+    pub evidence: Evidence,
     stage: SynthStage,
     next_job_id: u32,
     nodes: HashMap<String, TrackedNode>,
@@ -86,7 +87,7 @@ impl AndroidBootSynthesizer {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            evidence: crate::evidence::Evidence::default(),
+            evidence: Evidence::default(),
             stage: SynthStage::StageOneInit,
             next_job_id: 1,
             nodes: HashMap::new(),

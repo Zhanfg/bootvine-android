@@ -1,7 +1,12 @@
 //! Android-specific observations. No dependency edges or success inferred from boot completion.
 #![allow(clippy::pedantic, reason = "explicit event matching and bounded diagnostic formatting")]
 use std::{collections::BTreeMap, time::Duration};
-use ratatui_core::{buffer::Buffer, style::{Color, Style}};
+use bootvine_screen::{
+    boot_model::{BootChange, BootState, FailedUnit, FailureCause, FailureExplanation, FailureKind, FinishedRun,
+        JobKind, JobResult, Phase, RowStatus, TreeNode, TreeRow, UnitFacts, UnitKind, UnitTimeouts, Activity},
+    boot_view::BootProjection,
+};
+use crate::android_vocabulary::android_vocabulary;
 use crate::boot_events::AndroidEvent;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -18,9 +23,7 @@ impl Status {
     fn label(self) -> &'static str {
         match self { Self::Detected => "FOUND", Self::Starting => "START", Self::Observed => "SEEN", Self::Success => "OK", Self::Failed => "FAIL", Self::Skipped => "SKIP" }
     }
-    fn color(self) -> Color {
-        match self { Self::Failed => Color::LightRed, Self::Success => Color::LightGreen, Self::Starting => Color::Yellow, Self::Observed => Color::LightCyan, Self::Detected | Self::Skipped => Color::Gray }
-    }
+
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Observation {
@@ -105,8 +108,7 @@ pub fn logcat(at: Duration, pid: u32, level: &str, tag: &str, message: &str) -> 
     if matches!(tag, "LSPosed" | "LSPosed-Bridge" | "LSPosedService" | "VectorModuleManager" | "VectorLegacyBridge") {
         let (rest, status) = if let Some(rest) = message.strip_prefix("Loading module ") { (rest, Status::Starting) }
         else if let Some(rest) = message.strip_prefix("Loaded module ").and_then(|r| r.strip_suffix(" successfully." ).or_else(|| r.strip_suffix(" successfully"))) { (rest, Status::Success) }
-        else if let Some(rest) = message.strip_prefix("Failed to load module ") { (rest, Status::Failed) }
-        else { return None; };
+        else { (message.strip_prefix("Failed to load module ")?, Status::Failed) };
         let id = identifier(rest)?;
         // Scope by process: one process succeeding cannot certify all scopes.
         return Some(obs(Group::Lsp, &format!("{id}@{pid}"), status, at, "logcat", "process-scoped module event"));
@@ -221,37 +223,99 @@ impl Evidence {
         if self.items.len() < 2048 || self.items.contains_key(&key) { self.items.insert(key, o); }
     }
 
-    /// Render group coverage even when no logger is available; bounded display, newest faults first.
-    pub fn render(&self, buf: &mut Buffer, now: Duration) {
-        let width = usize::from(buf.area.width);
-        let height = buf.area.height;
-        let mut y = 0u16;
-        let mut line = |text: &str, color: Color| {
-            if y < height {
-                buf.set_stringn(0, y, text, width, Style::default().fg(color));
-                y += 1;
-            }
-        };
-        line(&format!("ANDROID BOOT  {:.2}s", now.as_secs_f64()), Color::White);
-        line(if self.boot_completed { "Boot complete | unconfirmed != OK" } else { "Live evidence | unconfirmed != OK" }, Color::Gray);
-        for f in self.failures.iter().rev().take(if height >= 32 { 2 } else { 1 }) {
-            line(&format!("FAIL {} @ {:.2}s [{}]", f.item, f.at.as_secs_f64(), f.source), Color::LightRed);
-            line(&f.detail, Color::LightRed);
-        }
+    /// Feed the original BootView a stable hierarchical projection. Category membership
+    /// is not a claim that Android init blocks on a module. Only explicit outcomes are done.
+    #[must_use]
+    pub fn tree_snapshot(&self, rows: u16) -> (BootState, BootProjection) {
+        let framework = self.items.values().any(|o| o.group == Group::Android &&
+            (o.item.starts_with("BootPhase ") || o.detail == "framework start"));
+        let phase = if framework { Phase::Host } else { Phase::Initrd };
+        let mut state = BootState::new(phase, &android_vocabulary());
+        state.set_root("android-boot".into());
+        if self.boot_completed { state.apply(BootChange::BootFinished); }
+        let mut forest = Vec::new();
+        // Reserve the original failure panel, time axis and footer on small portrait screens.
+        let budget = usize::from(rows).saturating_sub(16).max(6);
+        let per_group = budget.saturating_sub(6) / 6;
+        let mut job_id = 1u32;
         for group in Group::ALL {
-            let mut entries: Vec<&Observation> = self.items.values().filter(|o| o.group == group).collect();
-            entries.sort_by(|a,b| b.at.cmp(&a.at).then_with(|| a.item.cmp(&b.item)));
-            let limit = if height >= 36 { if group == Group::Modules { 4 } else { 2 } } else if height >= 27 { 2 } else { 1 };
-            line(&format!("-- {} ({})", group.title(), entries.len()), Color::LightBlue);
-            if entries.is_empty() { line("  UNKNOWN / no event observed", Color::Gray); }
-            let start = if entries.len() > limit {
-                usize::try_from(now.as_secs() / 2).unwrap_or(0) % entries.len()
-            } else { 0 };
-            for o in entries.iter().cycle().skip(start).take(limit.min(entries.len())) {
-                line(&format!("{} {:.2}s {}", o.status.label(), o.at.as_secs_f64(), o.item), o.status.color());
+            let entries: Vec<_> = self.items.values().filter(|o| o.group == group).collect();
+            let mut children = Vec::new();
+            let mut by_module: BTreeMap<&str, Vec<&Observation>> = BTreeMap::new();
+            if group == Group::Modules {
+                for o in &entries {
+                    let module = o.item.split('/').next().unwrap_or(&o.item);
+                    by_module.entry(module).or_default().push(o);
+                }
+                for (id, observations) in &by_module {
+                    let scripts: Vec<_> = observations.iter().filter(|o| o.item.contains('/')).map(|o| leaf(o, o.item.split_once('/').map_or(o.item.as_str(), |(_, script)| script))).collect();
+                    let mut node = branch(format!("{id} ({})", scripts.len()), scripts);
+                    if node.children.is_empty() {
+                        node = leaf(observations[0], id);
+                    }
+                    children.push(node);
+                }
+            } else {
+                children.extend(entries.iter().map(|o| leaf(o, &o.item)));
             }
-            if entries.len() > limit && height >= 36 { line(&format!("  +{} more observed", entries.len()-limit), Color::Gray); }
+            // Fixed lexical order: no time-driven sorting or paging. Fold large groups,
+            // expose their count, and keep full evidence in the RAM report.
+            let total = children.len();
+            if per_group == 0 {
+                children.clear();
+            } else if group == Group::Modules {
+                let mut remaining = per_group;
+                children.retain_mut(|node| {
+                    if remaining == 0 { return false; }
+                    remaining -= 1;
+                    let hidden = node.children.len().saturating_sub(remaining);
+                    node.children.truncate(remaining);
+                    remaining -= node.children.len();
+                    if hidden > 0 { node.row.label.push_str(&format!(" +{hidden}")); }
+                    true
+                });
+            } else {
+                children.truncate(per_group);
+            }
+            let shown = children.len();
+            let label = if entries.is_empty() { format!("{} [UNKNOWN]", group.title()) }
+                else if shown < total { format!("{} ({total}; +{} more)", group.title(), total-shown) }
+                else { format!("{} ({total})", group.title()) };
+            forest.push(branch(label, children));
+            for o in entries {
+                let unit = format!("{:?}:{}", o.group, o.item);
+                state.track_unit(UnitFacts {
+                    name: unit.clone(), short_name: o.item.clone(), kind: UnitKind::Service,
+                    description: None, after: Vec::new(), before: Vec::new(), timeouts: UnitTimeouts::default(),
+                }, Activity::default());
+                state.queue_job(job_id, &unit, JobKind::Unknown, o.at);
+                match o.status {
+                    Status::Success => state.finish_job(job_id, JobResult::Done, o.at),
+                    Status::Failed => state.finish_job(job_id, JobResult::Failed, o.at),
+                    Status::Skipped => state.finish_job(job_id, JobResult::Skipped, o.at),
+                    _ => {}
+                }
+                job_id += 1;
+                if let Some(duration) = self.durations.get(&(o.group, o.item.clone()))
+                    && let Some(started_at) = o.at.checked_sub(*duration)
+                {
+                    state.finished_runs.push(FinishedRun {
+                        label: o.item.clone(), started_at, finished_at: o.at,
+                        failed: o.status == Status::Failed,
+                    });
+                }
+            }
         }
+        // Keep earlier failures even after the item recovered. Use original FailurePanel.
+        state.failed = self.failures.iter().map(|o| FailedUnit {
+            unit: format!("{:?}:{}:{}", o.group, o.item, o.at.as_millis()),
+            label: o.item.clone(), kind: FailureKind::Broke,
+            explanation: FailureExplanation::Explained(FailureCause {
+                reason: o.detail.clone(),
+                log_lines: vec![format!("[{}] {:.2}s {}", o.source, o.at.as_secs_f64(), o.detail)],
+            }),
+        }).collect();
+        (state, BootProjection { forest, milestones: Vec::new() })
     }
 
     #[must_use]
@@ -273,9 +337,40 @@ impl Evidence {
         out
     }
 }
+fn branch(label: String, children: Vec<TreeNode>) -> TreeNode {
+    TreeNode {
+        row: TreeRow { depth: 0, label, description: None, kind: UnitKind::Target,
+            status: RowStatus::Waiting, chain: Vec::new() },
+        children,
+    }
+}
+fn leaf(o: &Observation, label: &str) -> TreeNode {
+    let status = match o.status {
+        Status::Success => RowStatus::Done,
+        Status::Failed => RowStatus::Failed(FailureKind::Broke),
+        // A start marker does not prove that the process is still executing.
+        _ => RowStatus::Waiting,
+    };
+    TreeNode { row: TreeRow {
+        depth: 0, label: format!("{} {label}", o.status.label()),
+        description: None, kind: UnitKind::Service, status, chain: Vec::new(),
+    }, children: Vec::new() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn original_tree_is_stable_and_nested() {
+        let mut e = Evidence::default();
+        e.observe(&AndroidEvent::ModuleDiscovered { id: "demo".into(), name: "Demo".into() });
+        e.observe(&AndroidEvent::Evidence(obs(Group::Modules, "demo/service.sh", Status::Starting, Duration::from_secs(1), "logcat", "start")));
+        let (_, p) = e.tree_snapshot(64);
+        let (_, again) = e.tree_snapshot(64);
+        assert_eq!(p.forest.len(), 6);
+        assert_eq!(p.forest[1].children[0].children[0].row.label, "START service.sh");
+        assert_eq!(p.forest[1].children[0].children[0].row, again.forest[1].children[0].children[0].row);
+        assert_eq!(p.forest[1].children[0].children[0].row.status, RowStatus::Waiting);
+    }
     #[test] fn installed_is_not_loaded() {
         let mut e = Evidence::default();
         e.observe(&AndroidEvent::ModuleDiscovered { id: "demo".into(), name: "Demo".into() });

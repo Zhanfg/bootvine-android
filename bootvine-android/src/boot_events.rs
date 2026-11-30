@@ -1,10 +1,11 @@
 use std::time::Duration;
+use crate::evidence::{self, Observation};
 
 use bootvine_screen::boot_model::boot_origin::BootOrigin;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AndroidEvent {
-    Evidence(crate::evidence::Observation),
+    Evidence(Observation),
     KernelSuReady {
         at: Duration,
         version: String,
@@ -173,7 +174,7 @@ pub fn parse_kmsg_or_dmesg_line(line: &str) -> Option<AndroidEvent> {
         let pid = pid_str.trim().parse().inspect_err(|_| ()).ok()?;
         return Some(AndroidEvent::KsudExec { at, pid });
     }
-    if let Some(o) = crate::evidence::kernel(at, msg) { return Some(AndroidEvent::Evidence(o)); }
+    if let Some(o) = evidence::kernel(at, msg) { return Some(AndroidEvent::Evidence(o)); }
     let init_msg = msg.strip_prefix("init: ")?;
     if let Some(rest) = init_msg.strip_prefix("init ")
         && let Some(stage) = rest.strip_suffix(" stage started!")
@@ -297,7 +298,7 @@ pub fn parse_monotonic_logcat_line(line: &str) -> Option<AndroidEvent> {
     let tid: u32 = tid_str.parse().unwrap_or(0);
     let message = message_raw.trim();
     let pid = tokens[tokens.len().checked_sub(4)?].parse().unwrap_or(0);
-    crate::evidence::logcat(at, pid, level, tag, message).map(AndroidEvent::Evidence).or_else(|| parse_logcat_payload(at, tid, level, tag, message))
+    evidence::logcat(at, pid, level, tag, message).map(AndroidEvent::Evidence).or_else(|| parse_logcat_payload(at, tid, level, tag, message))
 }
 
 #[must_use]
@@ -325,7 +326,7 @@ pub fn parse_wallclock_logcat_lines(text: &str, system_server_anchor: Duration) 
         let Some(at) = system_server_anchor.checked_add(Duration::from_millis(delta_ms)) else {
             continue;
         };
-        if let Some(event) = crate::evidence::logcat(at, pid, level, tag, message).map(AndroidEvent::Evidence).or_else(|| parse_logcat_payload(at, tid, level, tag, message)) {
+        if let Some(event) = evidence::logcat(at, pid, level, tag, message).map(AndroidEvent::Evidence).or_else(|| parse_logcat_payload(at, tid, level, tag, message)) {
             events.push(event);
         }
     }
