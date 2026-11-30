@@ -31,7 +31,7 @@ use bootvine_screen::{
     },
 };
 use clap::{Parser, ValueEnum};
-use ratatui_core::{buffer::Buffer, layout::Rect, widgets::Widget};
+use ratatui_core::{buffer::Buffer, layout::Rect};
 use rustix::{
     fs::{Mode, OFlags, open},
     io::{Errno, read},
@@ -207,12 +207,25 @@ fn discover_enabled_ksu_modules(modules_root: &Path) -> Vec<AndroidEvent> {
         let Some(folder_name) = dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if folder_name == "bootvine"
-            || dir.join("disable").exists()
-            || dir.join("remove").exists()
-        {
+        if folder_name == "bootvine" || folder_name.len() > 128 ||
+            !folder_name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
             continue;
         }
+        let disabled = dir.join("disable").exists() || dir.join("remove").exists();
+        for script in ["post-fs-data.sh", "post-mount.sh", "service.sh", "boot-completed.sh"] {
+            if dir.join(script).is_file() {
+                use bootvine_android::evidence::{Group, Observation, Status};
+                events.push(AndroidEvent::Evidence(Observation {
+                    group: Group::Modules,
+                    item: format!("{folder_name}/{script}"),
+                    status: if disabled { Status::Skipped } else { Status::Detected },
+                    at: Duration::ZERO,
+                    source: "inventory",
+                    detail: if disabled { "disabled/removal marker".into() } else { "script exists; execution unknown".into() },
+                }));
+            }
+        }
+        if disabled { continue; }
 
         let prop_text = fs::read_to_string(dir.join("module.prop")).unwrap_or_default();
         let name = prop_text
@@ -506,6 +519,7 @@ fn run_live_boot(module_dir: &Path, config: &Config) {
         .unwrap_or(hard_deadline);
     if !wait_for_surfaceflinger_ready(sf_wait_deadline) {
         log_live_milestone("timed out waiting for SurfaceFlinger; exiting");
+        let _ = fs::write("/dev/bootvine-evidence.txt", synth.evidence.report());
         return;
     }
     log_live_milestone("SurfaceFlinger ready; entering render loop");
@@ -515,6 +529,7 @@ fn run_live_boot(module_dir: &Path, config: &Config) {
     let mut previous_buffer: Option<Buffer> = None;
     let mut completed_at: Option<Duration> = None;
     let mut last_prop_poll = Duration::ZERO;
+    let mut last_report = Duration::ZERO;
 
     while monotonic_now() < hard_deadline {
         let now = monotonic_now();
@@ -527,6 +542,11 @@ fn run_live_boot(module_dir: &Path, config: &Config) {
             now,
         );
 
+        if now.checked_sub(last_report).unwrap_or(Duration::ZERO) >= Duration::from_secs(1) {
+            let _ = fs::write("/dev/bootvine-evidence.tmp", synth.evidence.report());
+            let _ = fs::rename("/dev/bootvine-evidence.tmp", "/dev/bootvine-evidence.txt");
+            last_report = now;
+        }
         if state.is_complete() {
             let finished_mark = *completed_at.get_or_insert(now);
             if now
@@ -579,6 +599,8 @@ fn run_live_boot(module_dir: &Path, config: &Config) {
     if let Some(active_surface) = surface {
         active_surface.close();
     }
+    let _ = fs::write("/dev/bootvine-evidence.tmp", synth.evidence.report());
+    let _ = fs::rename("/dev/bootvine-evidence.tmp", "/dev/bootvine-evidence.txt");
     log_live_milestone("live mode finished cleanly");
 }
 

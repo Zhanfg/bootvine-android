@@ -1,5 +1,6 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
+umask 077
 [ -f "$MODDIR/disable" ] && exit 0
 [ -f "$MODDIR/remove" ] && exit 0
 [ "$(getprop sys.boot_completed)" = "1" ] && exit 0

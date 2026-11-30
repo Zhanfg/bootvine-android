@@ -305,7 +305,7 @@ pub fn parse_wallclock_logcat_lines(text: &str, system_server_anchor: Duration) 
     let mut anchor_wall_ms: Option<u64> = None;
     let mut events = Vec::new();
     for line in text.lines() {
-        let Some((wall_ms, tid, level, tag, message)) = split_threadtime_logcat_line(line) else {
+        let Some((wall_ms, pid, tid, level, tag, message)) = split_threadtime_logcat_line(line) else {
             continue;
         };
         if anchor_wall_ms.is_none()
@@ -325,14 +325,14 @@ pub fn parse_wallclock_logcat_lines(text: &str, system_server_anchor: Duration) 
         let Some(at) = system_server_anchor.checked_add(Duration::from_millis(delta_ms)) else {
             continue;
         };
-        if let Some(event) = parse_logcat_payload(at, tid, level, tag, message) {
+        if let Some(event) = crate::evidence::logcat(at, pid, level, tag, message).map(AndroidEvent::Evidence).or_else(|| parse_logcat_payload(at, tid, level, tag, message)) {
             events.push(event);
         }
     }
     events
 }
 
-fn split_threadtime_logcat_line(line: &str) -> Option<(u64, u32, &str, &str, &str)> {
+fn split_threadtime_logcat_line(line: &str) -> Option<(u64, u32, u32, &str, &str, &str)> {
     let trimmed = line.trim_start();
     let (header, message_raw) = trimmed.split_once(':')?;
     if !header.contains('-') {
@@ -341,7 +341,7 @@ fn split_threadtime_logcat_line(line: &str) -> Option<(u64, u32, &str, &str, &st
     let mut parts = trimmed.split_whitespace();
     let _date = parts.next()?;
     let time_str = parts.next()?;
-    let _pid_str = parts.next()?;
+    let pid: u32 = parts.next()?.parse().ok()?;
     let tid_str = parts.next()?;
     let level = parts.next()?;
     let tag_with_colon = parts.next()?;
@@ -351,7 +351,7 @@ fn split_threadtime_logcat_line(line: &str) -> Option<(u64, u32, &str, &str, &st
     let (_, after_tag) = trimmed.split_once(tag)?;
     let message = after_tag.trim_start().strip_prefix(':')?.trim();
     let _ = message_raw;
-    Some((wall_ms, tid, level, tag, message))
+    Some((wall_ms, pid, tid, level, tag, message))
 }
 
 fn parse_hms_millis(hms: &str) -> Option<u64> {

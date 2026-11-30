@@ -1,4 +1,5 @@
 //! Android-specific observations. No dependency edges or success inferred from boot completion.
+#![allow(clippy::pedantic, reason = "explicit event matching and bounded diagnostic formatting")]
 use std::{collections::BTreeMap, time::Duration};
 use ratatui_core::{buffer::Buffer, style::{Color, Style}};
 use crate::boot_events::AndroidEvent;
@@ -47,6 +48,22 @@ fn script_identity(raw: &str) -> Option<String> {
 }
 #[must_use]
 pub fn kernel(at: Duration, message: &str) -> Option<Observation> {
+    // KernelPatch logs arguments as well; never retain or display those arguments.
+    if let Some(rest) = message.strip_prefix("[+] KP I load_module_ex: [")
+        .or_else(|| message.strip_prefix("[+] KP I load_module: ["))
+        && let Some((name, result)) = rest.split_once("] ")
+        && let Some(id) = identifier(name)
+    {
+        if result.starts_with("succeed with [") {
+            return Some(obs(Group::Kpm, id, Status::Success, at, "kmsg", "module init returned 0"));
+        }
+        if result.starts_with("failed with [")
+            && let Some((_, code)) = result.rsplit_once("] error: ")
+            && let Some(rc) = code.split(',').next().and_then(|v| v.trim().parse::<i32>().ok())
+        {
+            return Some(obs(Group::Kpm, id, Status::Failed, at, "kmsg", &format!("module init error {rc}")));
+        }
+    }
     // KernelPatch's named loading marker is an attempt, never proof of success.
     if let Some(rest) = message.split_once("loading kpm: ").map(|(_, r)| r) {
         let id = identifier(rest)?;
@@ -77,6 +94,10 @@ pub fn logcat(at: Duration, pid: u32, level: &str, tag: &str, message: &str) -> 
                 && let Some(id) = script_identity(rest)
             { return Some(obs(Group::Modules, &id, status, at, "logcat", detail)); }
         }
+        if let Some(rest) = message.strip_prefix("Failed to exec ")
+            && let Some((path, _)) = rest.split_once(": ")
+            && let Some(id) = script_identity(path)
+        { return Some(obs(Group::Modules, &id, Status::Failed, at, "logcat", "script spawn failed")); }
         if let Some(rest) = message.strip_suffix(" is not executable, skip")
             && let Some(id) = script_identity(rest)
         { return Some(obs(Group::Modules, &id, Status::Skipped, at, "logcat", "not executable")); }
@@ -89,6 +110,25 @@ pub fn logcat(at: Duration, pid: u32, level: &str, tag: &str, message: &str) -> 
         let id = identifier(rest)?;
         // Scope by process: one process succeeding cannot certify all scopes.
         return Some(obs(Group::Lsp, &format!("{id}@{pid}"), status, at, "logcat", "process-scoped module event"));
+    }
+    // AOSP event log records have process name at a stable field for these tags.
+    if matches!(tag, "am_proc_start" | "am_proc_died" | "am_crash" | "am_anr")
+        && let Some(raw) = message.strip_prefix('[')
+    {
+        let fields: Vec<_> = raw.split(',').map(str::trim).collect();
+        let index = if tag == "am_proc_start" { 3 } else { 2 };
+        if let Some(name) = fields.get(index)
+            && matches!(*name, "com.android.systemui" | "system_server")
+        {
+            let group = if *name == "system_server" { Group::Android } else { Group::Ui };
+            let (status, detail) = match tag {
+                "am_proc_start" => (Status::Starting, "process start"),
+                "am_proc_died" => (Status::Observed, "process death; cause unknown"),
+                "am_crash" => (Status::Failed, "process crash (am_crash)"),
+                _ => (Status::Failed, "process ANR (am_anr)"),
+            };
+            return Some(obs(group, name, status, at, "events", detail));
+        }
     }
     if tag == "wm_boot_animation_done" {
         return Some(obs(Group::Ui, "boot animation", Status::Observed, at, "events", "animation finished event"));
@@ -106,11 +146,8 @@ pub fn logcat(at: Duration, pid: u32, level: &str, tag: &str, message: &str) -> 
             && rest.contains("has died")
         { return Some(obs(Group::Ui, "SystemUI", Status::Failed, at, "logcat", "process died")); }
     }
-    if tag == "SystemUI" && matches!(level, "E" | "F") {
-        // Severity alone is not a startup failure. Keep only an explicit failure marker.
-        if message.starts_with("Failed to start") {
-            return Some(obs(Group::Ui, "SystemUI", Status::Failed, at, "logcat", "reported startup failure"));
-        }
+    if tag == "SystemUI" && matches!(level, "E" | "F") && message.starts_with("Failed to start") {
+        return Some(obs(Group::Ui, "SystemUI", Status::Failed, at, "logcat", "reported startup failure"));
     }
     None
 }
@@ -178,20 +215,20 @@ impl Evidence {
         };
         line(&format!("ANDROID BOOT  {:.2}s", now.as_secs_f64()), Color::White);
         line(if self.boot_completed { "Boot complete | unconfirmed != OK" } else { "Live evidence | unconfirmed != OK" }, Color::Gray);
-        for f in self.failures.iter().rev().take(3) {
+        for f in self.failures.iter().rev().take(if height >= 32 { 2 } else { 1 }) {
             line(&format!("FAIL {} @ {:.2}s [{}]", f.item, f.at.as_secs_f64(), f.source), Color::LightRed);
             line(&f.detail, Color::LightRed);
         }
         for group in Group::ALL {
             let mut entries: Vec<&Observation> = self.items.values().filter(|o| o.group == group).collect();
             entries.sort_by(|a,b| b.at.cmp(&a.at).then_with(|| a.item.cmp(&b.item)));
-            let limit = if group == Group::Modules { 4 } else { 2 };
+            let limit = if height >= 36 { if group == Group::Modules { 4 } else { 2 } } else if height >= 27 { 2 } else { 1 };
             line(&format!("-- {} ({})", group.title(), entries.len()), Color::LightBlue);
             if entries.is_empty() { line("  UNKNOWN / no event observed", Color::Gray); }
             for o in entries.iter().take(limit) {
                 line(&format!("{} {} {:.2}s", o.status.label(), o.item, o.at.as_secs_f64()), o.status.color());
             }
-            if entries.len() > limit { line(&format!("  +{} more observed", entries.len()-limit), Color::Gray); }
+            if entries.len() > limit && height >= 36 { line(&format!("  +{} more observed", entries.len()-limit), Color::Gray); }
         }
     }
 
@@ -237,6 +274,15 @@ mod tests {
         assert_eq!(a.status, Status::Starting);
         assert_eq!(b.status, Status::Success);
         assert_eq!(kernel(at, "loading kpm: demo, version: 1").unwrap().status, Status::Starting);
+    }
+    #[test] fn kpm_return_code_without_args() {
+        let at = Duration::from_secs(2);
+        let ok = kernel(at, "[+] KP I load_module_ex: [demo] succeed with [private]").unwrap();
+        let bad = kernel(at, "[+] KP I load_module_ex: [demo] failed with [private] error: -22, try exit ...").unwrap();
+        assert_eq!(ok.status, Status::Success);
+        assert_eq!(bad.status, Status::Failed);
+        assert_eq!(bad.detail, "module init error -22");
+        assert!(!format!("{bad:?}").contains("private"));
     }
     #[test] fn boot_animation_is_not_boot_completed() {
         let a = logcat(Duration::ZERO, 1, "I", "wm_boot_animation_done", "1").unwrap();
