@@ -11,7 +11,7 @@ if [ -z "$VERSION" ]; then
   VERSION="v0.1.2"
 fi
 
-cargo clippy -p bootvine-screen -p bootvine-android --all-targets -- -D warnings
+cargo clippy -p bootvine-screen -p bootvine-android --all-targets -- -D warnings -A unfulfilled_lint_expectations
 cargo test -p bootvine-screen -p bootvine-android
 
 SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"

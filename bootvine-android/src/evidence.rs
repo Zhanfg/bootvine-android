@@ -127,7 +127,16 @@ pub fn logcat(at: Duration, pid: u32, level: &str, tag: &str, message: &str) -> 
                 "am_crash" => (Status::Failed, "process crash (am_crash)"),
                 _ => (Status::Failed, "process ANR (am_anr)"),
             };
-            return Some(obs(group, name, status, at, "events", detail));
+            let mut detail = detail.to_owned();
+            if tag == "am_crash"
+                && let Some(exception) = fields.get(4).and_then(|v| identifier(v))
+            {
+                detail = format!("crash: {exception}");
+                if let Some(line) = fields.get(7).and_then(|v| v.trim_end_matches(']').parse::<u32>().ok()) {
+                    detail = format!("{detail}, line {line}");
+                }
+            }
+            return Some(obs(group, name, status, at, "events", &detail));
         }
     }
     if tag == "wm_boot_animation_done" {
@@ -144,7 +153,7 @@ pub fn logcat(at: Duration, pid: u32, level: &str, tag: &str, message: &str) -> 
         { return Some(obs(Group::Ui, "SystemUI", Status::Starting, at, "logcat", "process start")); }
         if let Some(rest) = message.strip_prefix("Process com.android.systemui ")
             && rest.contains("has died")
-        { return Some(obs(Group::Ui, "SystemUI", Status::Failed, at, "logcat", "process died")); }
+        { return Some(obs(Group::Ui, "SystemUI", Status::Observed, at, "logcat", "process died; cause unknown")); }
     }
     if tag == "SystemUI" && matches!(level, "E" | "F") && message.starts_with("Failed to start") {
         return Some(obs(Group::Ui, "SystemUI", Status::Failed, at, "logcat", "reported startup failure"));
@@ -155,6 +164,7 @@ pub fn logcat(at: Duration, pid: u32, level: &str, tag: &str, message: &str) -> 
 pub struct Evidence {
     items: BTreeMap<(Group, String), Observation>,
     failures: Vec<Observation>,
+    durations: BTreeMap<(Group, String), Duration>,
     boot_completed: bool,
 }
 impl Evidence {
@@ -195,6 +205,15 @@ impl Evidence {
         };
         let key = (o.group, o.item.clone());
         if self.items.get(&key).is_some_and(|old| old.at > o.at || (old.at == o.at && old.status == o.status)) { return; }
+        if o.status == Status::Starting {
+            self.durations.remove(&key);
+        } else if matches!(o.status, Status::Success | Status::Failed)
+            && let Some(old) = self.items.get(&key)
+            && old.status == Status::Starting
+            && let Some(duration) = o.at.checked_sub(old.at)
+        {
+            self.durations.insert(key.clone(), duration);
+        }
         if o.status == Status::Failed {
             if self.failures.len() == 64 { self.failures.remove(0); }
             self.failures.push(o.clone());
@@ -225,8 +244,11 @@ impl Evidence {
             let limit = if height >= 36 { if group == Group::Modules { 4 } else { 2 } } else if height >= 27 { 2 } else { 1 };
             line(&format!("-- {} ({})", group.title(), entries.len()), Color::LightBlue);
             if entries.is_empty() { line("  UNKNOWN / no event observed", Color::Gray); }
-            for o in entries.iter().take(limit) {
-                line(&format!("{} {} {:.2}s", o.status.label(), o.item, o.at.as_secs_f64()), o.status.color());
+            let start = if entries.len() > limit {
+                usize::try_from(now.as_secs() / 2).unwrap_or(0) % entries.len()
+            } else { 0 };
+            for o in entries.iter().cycle().skip(start).take(limit.min(entries.len())) {
+                line(&format!("{} {:.2}s {}", o.status.label(), o.at.as_secs_f64(), o.item), o.status.color());
             }
             if entries.len() > limit && height >= 36 { line(&format!("  +{} more observed", entries.len()-limit), Color::Gray); }
         }
@@ -240,6 +262,9 @@ impl Evidence {
             let _ = writeln!(out, "\n{}", group.title());
             for o in self.items.values().filter(|o| o.group == group) {
                 let _ = writeln!(out, "{}\t{:.3}s\t{}\t{}\t{}", o.status.label(), o.at.as_secs_f64(), o.item, o.source, o.detail);
+                if let Some(duration) = self.durations.get(&(o.group, o.item.clone())) {
+                    let _ = writeln!(out, "OBSERVED INTERVAL\t{}\t{} ms", o.item, duration.as_millis());
+                }
             }
         }
         for o in &self.failures {
