@@ -2,7 +2,7 @@ name: Android display recording
 on:
   push:
     branches: [dev/upstream-display]
-    paths: ['.github/workflows/android-recording.yml', 'scripts/record-android-preview.sh', 'fixtures/recording/**']
+    paths: ['.github/workflows/android-recording.yml', 'scripts/record-android-preview.sh', 'fixtures/recording/**', 'android-surface-host/src/**', 'bootvine-android/src/**', 'bootvine-screen/src/**']
   workflow_dispatch:
 permissions:
   contents: read

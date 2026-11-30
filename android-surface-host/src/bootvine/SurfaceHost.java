@@ -427,9 +427,26 @@ public final class SurfaceHost {
         }
 
         Class<?> bbqClass = Class.forName("android.graphics.BLASTBufferQueue");
-        Constructor<?> bbqCtor = bbqClass.getConstructor(
-                String.class, SurfaceControl.class, int.class, int.class, int.class);
-        Object bbq = bbqCtor.newInstance("BootvineBBQ", sc, width, height, PixelFormat.RGBA_8888);
+        Object bbq;
+        Constructor<?> legacyCtor;
+        try {
+            legacyCtor = bbqClass.getConstructor(
+                    String.class, SurfaceControl.class, int.class, int.class, int.class);
+        } catch (NoSuchMethodException absent) {
+            legacyCtor = null;
+        }
+        if (legacyCtor != null) {
+            // Preserve the original ColorOS constructor path.
+            bbq = legacyCtor.newInstance("BootvineBBQ", sc, width, height, PixelFormat.RGBA_8888);
+            System.err.println("[SurfaceHost] BLAST legacy constructor");
+        } else {
+            // AOSP Android 16 exposes a two-argument constructor and separate update().
+            Constructor<?> ctor = bbqClass.getConstructor(String.class, boolean.class);
+            bbq = ctor.newInstance("BootvineBBQ", false);
+            invokeMethod(bbq, "update", new Class<?>[]{SurfaceControl.class, int.class, int.class, int.class},
+                    new Object[]{sc, width, height, PixelFormat.RGBA_8888});
+            System.err.println("[SurfaceHost] BLAST two-argument constructor + update");
+        }
         Surface surface = (Surface) invokeMethod(bbq, "createSurface", new Class<?>[]{}, new Object[]{});
         if (surface == null || !surface.isValid()) {
             throw new IllegalStateException("BLASTBufferQueue.createSurface returned invalid Surface");
