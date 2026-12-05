@@ -1,5 +1,7 @@
-# Display readability
+# Display readability (fork)
 
-Based on HoneyWhiteCloud/Bootvine-for-Android (upstream history retained). The default 52-column grid replaces the upstream 76-column grid. On OnePlus 13's same physical panel, text size is proportional to active pixel width, not a fixed pixel count or an Android density value that may change during boot. 44 columns = large, 52 = default, 64 = dense, 76 = upstream density. Edit display-columns.conf in the module and use Action to preview. The actual glyph size depends on the font and its measured advance; physical readability must be tested on hardware.
-
-At 1440 and 1080 widths with 2.78% side padding, 52 columns provide approximately 26.15 and 19.62 pixels per cell. Both occupy 1.82% of panel width; the cell width is 46% larger than before. Row height uses measured font metrics with 12% leading. Resize fallback keeps the actual raster geometry and scales the surface only once. This is a visual overlay, not true replacement of the stock executable. ColorOS 17 compatibility is user-reported, not independently tested here. No release until build and device checks pass.
+See [upstream integration](UPSTREAM_SYNC_20261205.md). The WebUI and
+config.toml are now the single settings path. Default 52 columns and 112% line
+height preserve the larger portrait typography; adjust in WebUI. The old
+display-columns.conf is migrated on overlay installation only when no explicit
+TOML column value exists. No ColorOS 17 device validation is claimed.

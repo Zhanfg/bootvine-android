@@ -15,7 +15,7 @@ pub const PHASE_1000_TARGET: &str = "boot-done.target";
 pub const STAGE_ONE_MILESTONES: [(&str, &str); 4] = [
     (EARLY_MOUNT_TARGET, "Early Mount & Kernel Modules"),
     (POST_FS_DATA_TARGET, "Data Decryption & Restorecon"),
-    (KSU_MODULES_TARGET, "BakaSU Root & Module Scripts"),
+    (KSU_MODULES_TARGET, "Root Hooks & Module Scripts"),
     (NATIVE_CORE_TARGET, "SurfaceFlinger & Zygote"),
 ];
 
@@ -81,9 +81,7 @@ mod tests {
     #[test]
     fn java_class_names_and_timing_tags_shorten_cleanly() {
         assert_eq!(
-            clean_android_service_label(
-                "com.android.server.am.ActivityManagerService$Lifecycle"
-            ),
+            clean_android_service_label("com.android.server.am.ActivityManagerService$Lifecycle"),
             "ActivityManagerService"
         );
         assert_eq!(

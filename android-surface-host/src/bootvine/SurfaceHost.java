@@ -4,6 +4,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
+import android.graphics.PorterDuff;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.fonts.Font;
@@ -18,6 +19,7 @@ import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -29,20 +31,83 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class SurfaceHost {
     private static final byte[] MAGIC = new byte[]{'B', 'V', 'F', '1'};
     private static final int BOOTVINE_LAYER = 0x400003e8;
-    private static final int DEFAULT_COLUMNS = 52;
+    private static final int DEFAULT_TARGET_COLUMNS = 52;
     private static final int FALLBACK_WIDTH = 1080;
     private static final int FALLBACK_HEIGHT = 2376;
     private static final int DISPLAY_POLL_STRIDE = 2;
-    private static final int FADE_OUT_DURATION_MS = 420;
+    private static final int DEFAULT_FADE_OUT_MS = 420;
 
     private static boolean displayReflectionInitialized = false;
     private static boolean dynInfoErrorLogged = false;
     private static Long cachedPrimaryDisplayId = null;
+    private static IBinder cachedPrimaryDisplayToken = null;
     private static Method getPhysicalDisplayIdsMethod = null;
     private static Method getPhysicalDisplayTokenMethod = null;
-    private static Method getDynamicDisplayInfoMethod = null;
+    private static Method getInternalDisplayTokenMethod = null;
+    private static Method getDynamicDisplayInfoByIdMethod = null;
+    private static Method getDynamicDisplayInfoByTokenMethod = null;
 
     private SurfaceHost() {
+    }
+
+    private static final class HostOptions {
+        String fontPath = null;
+        int targetColumns = DEFAULT_TARGET_COLUMNS;
+        int padTop = 0;
+        int padBottom = 0;
+        int padX = 0;
+        int lineHeightPercent = 112;
+        int bgOpacityPercent = 100;
+        int fadeOutMs = DEFAULT_FADE_OUT_MS;
+
+        static HostOptions parse(String[] args) {
+            HostOptions opts = new HostOptions();
+            for (int i = 0; i < args.length; i++) {
+                String key = args[i];
+                if (i + 1 >= args.length) {
+                    break;
+                }
+                String val = args[i + 1];
+                if ("--font".equals(key)) {
+                    opts.fontPath = val;
+                    i++;
+                } else if ("--columns".equals(key)) {
+                    opts.targetColumns = clamp(parseIntOrDefault(val, DEFAULT_TARGET_COLUMNS), 44, 128);
+                    i++;
+                } else if ("--pad-top".equals(key)) {
+                    opts.padTop = clamp(parseIntOrDefault(val, 0), 0, 400);
+                    i++;
+                } else if ("--pad-bottom".equals(key)) {
+                    opts.padBottom = clamp(parseIntOrDefault(val, 0), 0, 400);
+                    i++;
+                } else if ("--pad-x".equals(key)) {
+                    opts.padX = clamp(parseIntOrDefault(val, 0), 0, 240);
+                    i++;
+                } else if ("--line-height".equals(key)) {
+                    opts.lineHeightPercent = clamp(parseIntOrDefault(val, 112), 92, 150);
+                    i++;
+                } else if ("--bg-opacity".equals(key)) {
+                    opts.bgOpacityPercent = clamp(parseIntOrDefault(val, 100), 35, 100);
+                    i++;
+                } else if ("--fade-ms".equals(key)) {
+                    opts.fadeOutMs = clamp(parseIntOrDefault(val, DEFAULT_FADE_OUT_MS), 0, 2500);
+                    i++;
+                }
+            }
+            return opts;
+        }
+
+        private static int parseIntOrDefault(String text, int fallback) {
+            try {
+                return Integer.parseInt(text.trim());
+            } catch (NumberFormatException ignored) {
+                return fallback;
+            }
+        }
+
+        private static int clamp(int val, int min, int max) {
+            return Math.max(min, Math.min(max, val));
+        }
     }
 
     private static final class DisplayMetricsInfo {
@@ -67,16 +132,16 @@ public final class SurfaceHost {
             this.surface = surface;
         }
 
-        void fadeOut(int durationMs) {
-            if (destroyed.get() || surfaceControl == null) {
+        void fadeOut(int durationMs, float startAlpha) {
+            if (durationMs <= 0 || destroyed.get() || surfaceControl == null) {
                 return;
             }
             int stepMs = 12;
-            int steps = Math.max(8, durationMs / stepMs);
+            int steps = Math.max(6, durationMs / stepMs);
             try {
                 for (int i = 1; i <= steps; i++) {
                     float progress = (float) i / (float) steps;
-                    float alpha = 0.5f * (1.0f + (float) Math.cos(Math.PI * progress));
+                    float alpha = startAlpha * 0.5f * (1.0f + (float) Math.cos(Math.PI * progress));
                     SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
                     if (i == 1) {
                         try {
@@ -246,81 +311,335 @@ public final class SurfaceHost {
         }
     }
 
+    private static void exemptHiddenApiPolicy() {
+        try {
+            Class<?> vmRuntimeClass = Class.forName("dalvik.system.VMRuntime");
+            Method getRuntime = vmRuntimeClass.getDeclaredMethod("getRuntime");
+            getRuntime.setAccessible(true);
+            Object runtime = getRuntime.invoke(null);
+            Method setExemptions =
+                    vmRuntimeClass.getDeclaredMethod("setHiddenApiExemptions", String[].class);
+            setExemptions.setAccessible(true);
+            setExemptions.invoke(runtime, new Object[]{new String[]{"L"}});
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static DisplayMetricsInfo extractSizeFromDynamicDisplayInfo(Object dynInfo)
+            throws Exception {
+        if (dynInfo == null) {
+            return null;
+        }
+        int activeId = findField(dynInfo.getClass(), "activeDisplayModeId").getInt(dynInfo);
+        Object[] modes = (Object[]) findField(dynInfo.getClass(), "supportedDisplayModes").get(dynInfo);
+        if (modes == null || modes.length == 0) {
+            return null;
+        }
+        Object chosen = modes[0];
+        for (Object mode : modes) {
+            int id = readIntProperty(mode, "id", "getId");
+            if (id == activeId) {
+                chosen = mode;
+                break;
+            }
+        }
+        int w = readIntProperty(chosen, "width", "getWidth");
+        int h = readIntProperty(chosen, "height", "getHeight");
+        return validSize(w, h);
+    }
+
     private static void initDisplayControlReflection() {
         if (displayReflectionInitialized) {
             return;
         }
         displayReflectionInitialized = true;
         try {
-            getDynamicDisplayInfoMethod =
+            getDynamicDisplayInfoByIdMethod =
                     findMethod(SurfaceControl.class, "getDynamicDisplayInfo", long.class);
-        } catch (Throwable t) {
-            System.err.println("[SurfaceHost] getDynamicDisplayInfo unavailable: " + t);
-        }
-        cachedPrimaryDisplayId = queryPrimaryDisplayIdFromSurfaceFlinger();
-        if (cachedPrimaryDisplayId != null && getDynamicDisplayInfoMethod != null) {
-            System.err.println("[SurfaceHost] DynamicDisplayInfo ready for displayId="
-                    + Long.toUnsignedString(cachedPrimaryDisplayId));
-            return;
+        } catch (Throwable ignored) {
         }
         try {
-            File serverLib = new File("/system/lib64/libandroid_servers.so");
-            if (serverLib.exists()) {
-                System.load(serverLib.getAbsolutePath());
-            }
-            Class<?> displayControlClass = Class.forName("com.android.server.display.DisplayControl");
-            getPhysicalDisplayIdsMethod = findMethod(displayControlClass, "getPhysicalDisplayIds");
+            getDynamicDisplayInfoByTokenMethod =
+                    findMethod(SurfaceControl.class, "getDynamicDisplayInfo", IBinder.class);
+        } catch (Throwable ignored) {
+        }
+        try {
+            getPhysicalDisplayIdsMethod = findMethod(SurfaceControl.class, "getPhysicalDisplayIds");
+        } catch (Throwable ignored) {
+        }
+        try {
+            getPhysicalDisplayTokenMethod =
+                    findMethod(SurfaceControl.class, "getPhysicalDisplayToken", long.class);
+        } catch (Throwable ignored) {
+        }
+        try {
+            getInternalDisplayTokenMethod =
+                    findMethod(SurfaceControl.class, "getInternalDisplayToken");
+        } catch (Throwable ignored) {
+        }
+
+        if (getPhysicalDisplayIdsMethod != null) {
             try {
-                getPhysicalDisplayTokenMethod =
-                        findMethod(displayControlClass, "getPhysicalDisplayToken", long.class);
+                long[] ids = (long[]) getPhysicalDisplayIdsMethod.invoke(null);
+                if (ids != null && ids.length > 0) {
+                    cachedPrimaryDisplayId = ids[0];
+                    if (getPhysicalDisplayTokenMethod != null) {
+                        cachedPrimaryDisplayToken =
+                                (IBinder) getPhysicalDisplayTokenMethod.invoke(null, ids[0]);
+                    }
+                }
             } catch (Throwable ignored) {
             }
-            long[] ids = (long[]) getPhysicalDisplayIdsMethod.invoke(null);
-            if (ids != null && ids.length > 0) {
-                cachedPrimaryDisplayId = ids[0];
+        }
+        if (cachedPrimaryDisplayToken == null && getInternalDisplayTokenMethod != null) {
+            try {
+                cachedPrimaryDisplayToken = (IBinder) getInternalDisplayTokenMethod.invoke(null);
+            } catch (Throwable ignored) {
             }
-            System.err.println("[SurfaceHost] DisplayControl reflection ready");
-        } catch (Throwable t) {
-            System.err.println("[SurfaceHost] DisplayControl fallback unavailable: " + t);
+        }
+
+        if (cachedPrimaryDisplayToken != null && getDynamicDisplayInfoByTokenMethod != null) {
+            System.err.println("[SurfaceHost] DynamicDisplayInfo(IBinder) ready");
+            return;
+        }
+        if (cachedPrimaryDisplayToken != null && getDynamicDisplayInfoByIdMethod == null) {
+            System.err.println("[SurfaceHost] Legacy SurfaceControl display token ready");
+            return;
+        }
+
+        if (cachedPrimaryDisplayId == null) {
+            cachedPrimaryDisplayId = queryPrimaryDisplayIdFromSurfaceFlinger();
+        }
+        if (getPhysicalDisplayIdsMethod == null || getPhysicalDisplayTokenMethod == null) {
+            try {
+                String sysLibDir = android.os.Process.is64Bit() ? "/system/lib64" : "/system/lib";
+                File serverLib = new File(sysLibDir, "libandroid_servers.so");
+                if (serverLib.exists()) {
+                    System.load(serverLib.getAbsolutePath());
+                }
+                Class<?> displayControlClass = Class.forName("com.android.server.display.DisplayControl");
+                getPhysicalDisplayIdsMethod = findMethod(displayControlClass, "getPhysicalDisplayIds");
+                try {
+                    getPhysicalDisplayTokenMethod =
+                            findMethod(displayControlClass, "getPhysicalDisplayToken", long.class);
+                } catch (Throwable ignored) {
+                }
+                long[] ids = (long[]) getPhysicalDisplayIdsMethod.invoke(null);
+                if (ids != null && ids.length > 0) {
+                    if (cachedPrimaryDisplayId == null) {
+                        cachedPrimaryDisplayId = ids[0];
+                    }
+                    if (getPhysicalDisplayTokenMethod != null && cachedPrimaryDisplayToken == null) {
+                        cachedPrimaryDisplayToken =
+                                (IBinder) getPhysicalDisplayTokenMethod.invoke(null, ids[0]);
+                    }
+                }
+                System.err.println("[SurfaceHost] DisplayControl reflection ready");
+            } catch (Throwable t) {
+                if (cachedPrimaryDisplayId == null) {
+                    System.err.println("[SurfaceHost] DisplayControl fallback unavailable: " + t);
+                }
+            }
+        }
+        if (cachedPrimaryDisplayId != null && getDynamicDisplayInfoByIdMethod != null) {
+            System.err.println("[SurfaceHost] DynamicDisplayInfo ready for displayId="
+                    + Long.toUnsignedString(cachedPrimaryDisplayId));
         }
     }
 
     private static IBinder queryPrimaryDisplayToken() {
-        if (getPhysicalDisplayIdsMethod == null || getPhysicalDisplayTokenMethod == null) {
-            return null;
+        if (cachedPrimaryDisplayToken != null) {
+            return cachedPrimaryDisplayToken;
         }
-        try {
-            long[] ids = (long[]) getPhysicalDisplayIdsMethod.invoke(null);
-            if (ids != null && ids.length > 0) {
-                return (IBinder) getPhysicalDisplayTokenMethod.invoke(null, ids[0]);
+        if (getPhysicalDisplayIdsMethod != null && getPhysicalDisplayTokenMethod != null) {
+            try {
+                long[] ids = (long[]) getPhysicalDisplayIdsMethod.invoke(null);
+                if (ids != null && ids.length > 0) {
+                    IBinder tok = (IBinder) getPhysicalDisplayTokenMethod.invoke(null, ids[0]);
+                    if (tok != null) {
+                        cachedPrimaryDisplayToken = tok;
+                        return tok;
+                    }
+                }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
+        }
+        if (getInternalDisplayTokenMethod != null) {
+            try {
+                IBinder tok = (IBinder) getInternalDisplayTokenMethod.invoke(null);
+                if (tok != null) {
+                    cachedPrimaryDisplayToken = tok;
+                    return tok;
+                }
+            } catch (Throwable ignored) {
+            }
         }
         return null;
     }
 
-    private static DisplayMetricsInfo normalizePortrait(int w, int h) {
+    private static DisplayMetricsInfo validSize(int w, int h) {
         if (w <= 0 || h <= 0) {
             return null;
-        }
-        if (w > h) {
-            return new DisplayMetricsInfo(h, w);
         }
         return new DisplayMetricsInfo(w, h);
     }
 
     private static DisplayMetricsInfo parseSizePair(String text) {
         int sep = text.indexOf('x');
+        if (sep <= 0) {
+            sep = text.indexOf(',');
+        }
         if (sep <= 0 || sep + 1 >= text.length()) {
             return null;
         }
         try {
             int w = Integer.parseInt(text.substring(0, sep).trim());
             int h = Integer.parseInt(text.substring(sep + 1).trim());
-            return normalizePortrait(w, h);
+            return validSize(w, h);
         } catch (NumberFormatException ignored) {
             return null;
         }
+    }
+
+    private static DisplayMetricsInfo querySurfaceFlingerDumpActiveMode() {
+        Process proc = null;
+        try {
+            proc = new ProcessBuilder("/system/bin/dumpsys", "SurfaceFlinger")
+                    .redirectErrorStream(true)
+                    .start();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (trimmed.contains("activeMode=") && trimmed.contains("width=") && trimmed.contains("height=")) {
+                        int wIdx = trimmed.indexOf("width=");
+                        int hIdx = trimmed.indexOf("height=");
+                        if (wIdx >= 0 && hIdx > wIdx) {
+                            String wSub = trimmed.substring(wIdx + 6).split("[,}\\s]")[0];
+                            String hSub = trimmed.substring(hIdx + 7).split("[,}\\s]")[0];
+                            DisplayMetricsInfo parsed = validSize(
+                                    Integer.parseInt(wSub.trim()),
+                                    Integer.parseInt(hSub.trim()));
+                            if (parsed != null) {
+                                return parsed;
+                            }
+                        }
+                    }
+                }
+            }
+            proc.waitFor();
+        } catch (Throwable ignored) {
+        } finally {
+            if (proc != null) {
+                proc.destroy();
+            }
+        }
+        return null;
+    }
+
+    private static DisplayMetricsInfo queryKernelDrmOrFbResolution() {
+        try {
+            File drmDir = new File("/sys/class/drm");
+            File[] entries = drmDir.listFiles();
+            if (entries != null) {
+                for (File entry : entries) {
+                    String name = entry.getName();
+                    if (!name.contains("DSI") && !name.contains("eDP") && !name.contains("DP")) {
+                        continue;
+                    }
+                    File modesFile = new File(entry, "modes");
+                    if (modesFile.isFile() && modesFile.canRead()) {
+                        try (BufferedReader br = new BufferedReader(
+                                new InputStreamReader(new java.io.FileInputStream(modesFile), StandardCharsets.UTF_8))) {
+                            String firstMode = br.readLine();
+                            if (firstMode != null) {
+                                DisplayMetricsInfo parsed = parseSizePair(firstMode.trim());
+                                if (parsed != null) {
+                                    return parsed;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            File fbSize = new File("/sys/class/graphics/fb0/modes");
+            if (!fbSize.isFile()) {
+                fbSize = new File("/sys/class/graphics/fb0/virtual_size");
+            }
+            if (fbSize.isFile() && fbSize.canRead()) {
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(new java.io.FileInputStream(fbSize), StandardCharsets.UTF_8))) {
+                    String raw = br.readLine();
+                    if (raw != null) {
+                        String cleaned = raw.replace("U:", "").split("-")[0].trim();
+                        DisplayMetricsInfo parsed = parseSizePair(cleaned);
+                        if (parsed != null) {
+                            return parsed;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static DisplayMetricsInfo queryLegacyDisplayTokenSize() {
+        try {
+            IBinder token = queryPrimaryDisplayToken();
+            if (token == null) {
+                return null;
+            }
+            if (getDynamicDisplayInfoByTokenMethod != null) {
+                try {
+                    Object dynInfo = getDynamicDisplayInfoByTokenMethod.invoke(null, token);
+                    DisplayMetricsInfo resolved = extractSizeFromDynamicDisplayInfo(dynInfo);
+                    if (resolved != null) {
+                        return resolved;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                Method getActive = findMethod(SurfaceControl.class, "getActiveDisplayMode", IBinder.class);
+                Object mode = getActive.invoke(null, token);
+                if (mode != null) {
+                    int w = readIntProperty(mode, "width", "getWidth");
+                    int h = readIntProperty(mode, "height", "getHeight");
+                    DisplayMetricsInfo info = validSize(w, h);
+                    if (info != null) {
+                        return info;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method getConfigs = findMethod(SurfaceControl.class, "getDisplayConfigs", IBinder.class);
+                Object[] configs = (Object[]) getConfigs.invoke(null, token);
+                if (configs != null && configs.length > 0) {
+                    int activeIdx = 0;
+                    try {
+                        Method getActiveCfg = findMethod(SurfaceControl.class, "getActiveConfig", IBinder.class);
+                        activeIdx = ((Number) getActiveCfg.invoke(null, token)).intValue();
+                    } catch (Throwable ignored) {
+                    }
+                    if (activeIdx < 0 || activeIdx >= configs.length) {
+                        activeIdx = 0;
+                    }
+                    Object chosenCfg = configs[activeIdx];
+                    int w = readIntProperty(chosenCfg, "width", "getWidth");
+                    int h = readIntProperty(chosenCfg, "height", "getHeight");
+                    DisplayMetricsInfo info = validSize(w, h);
+                    if (info != null) {
+                        return info;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static DisplayMetricsInfo queryWindowSizeViaCmd() {
@@ -354,8 +673,8 @@ public final class SurfaceHost {
         }
     }
 
-    private static DisplayMetricsInfo queryActiveDisplaySize(boolean allowCmdFallback) {
-        if (getDynamicDisplayInfoMethod != null) {
+    private static DisplayMetricsInfo queryActiveDisplaySize(boolean allowSlowFallbacks) {
+        if (getDynamicDisplayInfoByIdMethod != null) {
             Long targetId = cachedPrimaryDisplayId;
             if (targetId == null && getPhysicalDisplayIdsMethod != null) {
                 try {
@@ -369,26 +688,10 @@ public final class SurfaceHost {
             }
             if (targetId != null) {
                 try {
-                    Object dynInfo = getDynamicDisplayInfoMethod.invoke(null, targetId.longValue());
-                    if (dynInfo != null) {
-                        int activeId = findField(dynInfo.getClass(), "activeDisplayModeId").getInt(dynInfo);
-                        Object[] modes = (Object[]) findField(dynInfo.getClass(), "supportedDisplayModes").get(dynInfo);
-                        if (modes != null && modes.length > 0) {
-                            Object chosen = modes[0];
-                            for (Object mode : modes) {
-                                int id = readIntProperty(mode, "id", "getId");
-                                if (id == activeId) {
-                                    chosen = mode;
-                                    break;
-                                }
-                            }
-                            int w = readIntProperty(chosen, "width", "getWidth");
-                            int h = readIntProperty(chosen, "height", "getHeight");
-                            DisplayMetricsInfo normalized = normalizePortrait(w, h);
-                            if (normalized != null) {
-                                return normalized;
-                            }
-                        }
+                    Object dynInfo = getDynamicDisplayInfoByIdMethod.invoke(null, targetId.longValue());
+                    DisplayMetricsInfo resolved = extractSizeFromDynamicDisplayInfo(dynInfo);
+                    if (resolved != null) {
+                        return resolved;
                     }
                 } catch (Throwable dynErr) {
                     if (!dynInfoErrorLogged) {
@@ -398,17 +701,108 @@ public final class SurfaceHost {
                 }
             }
         }
-        if (allowCmdFallback) {
+        DisplayMetricsInfo legacyBinder = queryLegacyDisplayTokenSize();
+        if (legacyBinder != null) {
+            return legacyBinder;
+        }
+        if (allowSlowFallbacks) {
+            DisplayMetricsInfo sfMode = querySurfaceFlingerDumpActiveMode();
+            if (sfMode != null) {
+                return sfMode;
+            }
+            DisplayMetricsInfo drmMode = queryKernelDrmOrFbResolution();
+            if (drmMode != null) {
+                return drmMode;
+            }
             return queryWindowSizeViaCmd();
         }
         return null;
     }
 
-    private static OverlayResources createOpaqueTopOverlay(int width, int height) throws Exception {
+    private static int resolveEffectiveSdkInt() {
+        int sdk = android.os.Build.VERSION.SDK_INT;
+        String[] paths = new String[]{"/system/build.prop", "/system/etc/build.prop"};
+        int fallbackBuildSdk = 0;
+        for (String path : paths) {
+            File f = new File(path);
+            if (!f.isFile() || !f.canRead()) {
+                continue;
+            }
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                        continue;
+                    }
+                    int eq = trimmed.indexOf('=');
+                    if (eq <= 0) {
+                        continue;
+                    }
+                    String key = trimmed.substring(0, eq).trim();
+                    String val = trimmed.substring(eq + 1).trim();
+                    if ("ro.system.build.version.sdk".equals(key)) {
+                        int parsed = Integer.parseInt(val);
+                        if (parsed > sdk) {
+                            return parsed;
+                        }
+                    } else if ("ro.build.version.sdk".equals(key) && fallbackBuildSdk == 0) {
+                        fallbackBuildSdk = Integer.parseInt(val);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return Math.max(sdk, fallbackBuildSdk);
+    }
+
+    private static OverlayResources createTopOverlay(int width, int height, boolean isOpaque) throws Exception {
         SurfaceControl.Builder builder = new SurfaceControl.Builder()
                 .setName("BootvineOverlay");
-        invokeMethod(builder, "setHidden", new Class<?>[]{boolean.class}, new Object[]{false});
-        invokeMethod(builder, "setBLASTLayer", new Class<?>[]{}, new Object[]{});
+        try {
+            invokeMethod(builder, "setHidden", new Class<?>[]{boolean.class}, new Object[]{false});
+        } catch (Throwable ignored) {
+        }
+
+        boolean useBlast = false;
+        Class<?> bbqClass = null;
+        Constructor<?> bbqFiveArgCtor = null;
+        Constructor<?> bbqTwoArgCtor = null;
+        Method bbqUpdateMethod = null;
+        Method bbqCreateSurfaceMethod = null;
+        if (resolveEffectiveSdkInt() >= 31) {
+            try {
+                findMethod(builder.getClass(), "setBLASTLayer");
+                bbqClass = Class.forName("android.graphics.BLASTBufferQueue");
+                bbqCreateSurfaceMethod = findMethod(bbqClass, "createSurface");
+                try {
+                    bbqFiveArgCtor = bbqClass.getConstructor(
+                            String.class, SurfaceControl.class, int.class, int.class, int.class);
+                } catch (NoSuchMethodException missingCombinedConstructor) {
+                    bbqTwoArgCtor = bbqClass.getConstructor(String.class, boolean.class);
+                    bbqUpdateMethod = bbqClass.getMethod(
+                            "update", SurfaceControl.class, int.class, int.class, int.class);
+                }
+                invokeMethod(builder, "setBLASTLayer", new Class<?>[]{}, new Object[]{});
+                useBlast = true;
+            } catch (Throwable legacyFallback) {
+                System.err.println("[SurfaceHost] BLAST unavailable, using legacy Surface buffer: " + legacyFallback);
+                useBlast = false;
+            }
+        }
+        if (!useBlast) {
+            try {
+                invokeMethod(builder, "setBufferSize", new Class<?>[]{int.class, int.class}, new Object[]{width, height});
+            } catch (NoSuchMethodException legacySizeMethod) {
+                invokeMethod(builder, "setSize", new Class<?>[]{int.class, int.class}, new Object[]{width, height});
+            }
+            try {
+                invokeMethod(builder, "setFormat", new Class<?>[]{int.class}, new Object[]{PixelFormat.RGBA_8888});
+            } catch (Throwable ignored) {
+            }
+        }
+
         SurfaceControl sc = builder.build();
 
         IBinder displayToken = queryPrimaryDisplayToken();
@@ -426,30 +820,32 @@ public final class SurfaceHost {
             }
         }
 
-        Class<?> bbqClass = Class.forName("android.graphics.BLASTBufferQueue");
-        Object bbq;
-        Constructor<?> legacyCtor;
-        try {
-            legacyCtor = bbqClass.getConstructor(
-                    String.class, SurfaceControl.class, int.class, int.class, int.class);
-        } catch (NoSuchMethodException absent) {
-            legacyCtor = null;
-        }
-        if (legacyCtor != null) {
-            // Preserve the original ColorOS constructor path.
-            bbq = legacyCtor.newInstance("BootvineBBQ", sc, width, height, PixelFormat.RGBA_8888);
-            System.err.println("[SurfaceHost] BLAST legacy constructor");
+        Object bbq = null;
+        Surface surface;
+        if (useBlast) {
+            if (bbqFiveArgCtor != null) {
+                bbq = bbqFiveArgCtor.newInstance("BootvineBBQ", sc, width, height, PixelFormat.RGBA_8888);
+            } else {
+                bbq = bbqTwoArgCtor.newInstance("BootvineBBQ", true);
+                bbqUpdateMethod.invoke(bbq, sc, width, height, PixelFormat.RGBA_8888);
+                System.err.println("[SurfaceHost] initialized BLAST with constructor and update");
+            }
+            surface = (Surface) bbqCreateSurfaceMethod.invoke(bbq);
         } else {
-            // AOSP Android 16 exposes a two-argument constructor and separate update().
-            Constructor<?> ctor = bbqClass.getConstructor(String.class, boolean.class);
-            bbq = ctor.newInstance("BootvineBBQ", false);
-            invokeMethod(bbq, "update", new Class<?>[]{SurfaceControl.class, int.class, int.class, int.class},
-                    new Object[]{sc, width, height, PixelFormat.RGBA_8888});
-            System.err.println("[SurfaceHost] BLAST two-argument constructor + update");
+            try {
+                Constructor<Surface> legacyCtor = Surface.class.getConstructor(SurfaceControl.class);
+                legacyCtor.setAccessible(true);
+                surface = legacyCtor.newInstance(sc);
+            } catch (NoSuchMethodException missingScCtor) {
+                Constructor<Surface> emptyCtor = Surface.class.getDeclaredConstructor();
+                emptyCtor.setAccessible(true);
+                surface = emptyCtor.newInstance();
+                invokeMethod(surface, "copyFrom", new Class<?>[]{SurfaceControl.class}, new Object[]{sc});
+            }
         }
-        Surface surface = (Surface) invokeMethod(bbq, "createSurface", new Class<?>[]{}, new Object[]{});
+
         if (surface == null || !surface.isValid()) {
-            throw new IllegalStateException("BLASTBufferQueue.createSurface returned invalid Surface");
+            throw new IllegalStateException("Overlay Surface creation returned invalid Surface");
         }
 
         SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
@@ -460,7 +856,10 @@ public final class SurfaceHost {
                 "setPosition",
                 new Class<?>[]{SurfaceControl.class, float.class, float.class},
                 new Object[]{sc, 0f, 0f});
-        invokeMethod(tx, "setOpaque", new Class<?>[]{SurfaceControl.class, boolean.class}, new Object[]{sc, true});
+        try {
+            invokeMethod(tx, "setOpaque", new Class<?>[]{SurfaceControl.class, boolean.class}, new Object[]{sc, isOpaque});
+        } catch (Throwable ignored) {
+        }
         invokeMethod(tx, "show", new Class<?>[]{SurfaceControl.class}, new Object[]{sc});
         invokeMethod(tx, "apply", new Class<?>[]{boolean.class}, new Object[]{true});
         tx.close();
@@ -475,15 +874,15 @@ public final class SurfaceHost {
             float sy = (float) targetHeight / (float) baseHeight;
             SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
             invokeMethod(
-                    tx,
-                    "setMatrix",
-                    new Class<?>[]{SurfaceControl.class, float.class, float.class, float.class, float.class},
-                    new Object[]{sc, sx, 0f, 0f, sy});
+                tx,
+                "setMatrix",
+                new Class<?>[]{SurfaceControl.class, float.class, float.class, float.class, float.class},
+                new Object[]{sc, sx, 0f, 0f, sy});
             invokeMethod(
-                    tx,
-                    "setPosition",
-                    new Class<?>[]{SurfaceControl.class, float.class, float.class},
-                    new Object[]{sc, 0f, 0f});
+                tx,
+                "setPosition",
+                new Class<?>[]{SurfaceControl.class, float.class, float.class},
+                new Object[]{sc, 0f, 0f});
             invokeMethod(tx, "apply", new Class<?>[]{boolean.class}, new Object[]{false});
             tx.close();
             System.err.println("[SurfaceHost] display resized -> " + targetWidth + "x" + targetHeight
@@ -540,31 +939,47 @@ public final class SurfaceHost {
         return Typeface.DEFAULT;
     }
 
+    private static boolean isDoubleWidthSymbol(String symbol) {
+        if (symbol == null || symbol.isEmpty()) {
+            return false;
+        }
+        int cp = symbol.codePointAt(0);
+        if (cp < 0x1100) {
+            return false;
+        }
+        return (cp <= 0x115F)
+                || cp == 0x2329
+                || cp == 0x232A
+                || (cp >= 0x2E80 && cp <= 0x303E)
+                || (cp >= 0x3040 && cp <= 0x4DBF)
+                || (cp >= 0x4E00 && cp <= 0xA4CF)
+                || (cp >= 0xA960 && cp <= 0xA97C)
+                || (cp >= 0xAC00 && cp <= 0xD7A3)
+                || (cp >= 0xF900 && cp <= 0xFAFF)
+                || (cp >= 0xFE10 && cp <= 0xFE19)
+                || (cp >= 0xFE30 && cp <= 0xFE6F)
+                || (cp >= 0xFF01 && cp <= 0xFF60)
+                || (cp >= 0xFFE0 && cp <= 0xFFE6)
+                || (cp >= 0x1F300 && cp <= 0x1FAFF)
+                || (cp >= 0x20000 && cp <= 0x3FFFD);
+    }
+
     public static void main(String[] args) {
         OverlayResources overlay = null;
         Bitmap offscreen = null;
         boolean failed = false;
         try {
-            String fontPath = null;
-            int targetColumns = DEFAULT_COLUMNS;
-            for (int i = 0; i < args.length; i++) {
-                if ("--font".equals(args[i]) && i + 1 < args.length) {
-                    fontPath = args[i + 1];
-                    i++;
-                } else if ("--columns-file".equals(args[i]) && i + 1 < args.length) {
-                    try (BufferedReader r = new BufferedReader(new java.io.FileReader(args[++i]))) {
-                        targetColumns = GridSizing.parseColumns(r.readLine());
-                    } catch (Exception ignored) {
-                        targetColumns = DEFAULT_COLUMNS;
-                    }
-                }
-            }
-            System.err.println("[SurfaceHost] starting, columns=" + targetColumns);
+            HostOptions opts = HostOptions.parse(args);
+            System.err.println("[SurfaceHost] starting, font=" + opts.fontPath
+                    + " cols=" + opts.targetColumns
+                    + " bgOpacity=" + opts.bgOpacityPercent
+                    + " fadeMs=" + opts.fadeOutMs);
 
             if (Looper.getMainLooper() == null) {
                 Looper.prepareMainLooper();
             }
 
+            exemptHiddenApiPolicy();
             initSystemFontMap();
             initDisplayControlReflection();
 
@@ -585,7 +1000,7 @@ public final class SurfaceHost {
             int modeWidth = baseWidth;
             int modeHeight = baseHeight;
 
-            Typeface regularFace = loadMonospaceFont(fontPath);
+            Typeface regularFace = loadMonospaceFont(opts.fontPath);
             Typeface boldFace = null;
             if (regularFace != null) {
                 try {
@@ -594,10 +1009,18 @@ public final class SurfaceHost {
                 }
             }
 
-            GridSizing layout = new GridSizing(baseWidth, baseHeight, targetColumns);
-            int padTop = layout.padTop;
-            int usableHeight = layout.usableHeight;
-            float targetCellWidth = layout.cellWidth;
+            int padX = (opts.padX > 0) ? opts.padX : Math.max(24, baseWidth / 36);
+            int padTop = (opts.padTop > 0) ? opts.padTop : Math.max(80, baseHeight / 25);
+            int padBottom = (opts.padBottom > 0) ? opts.padBottom : Math.max(48, baseHeight / 36);
+            int usableWidth = Math.max(320, baseWidth - padX * 2);
+            int usableHeight = Math.max(480, baseHeight - padTop - padBottom);
+
+            int effectiveCols = opts.targetColumns;
+            if (baseWidth >= Math.round(baseHeight * 0.78f) && effectiveCols <= 76) {
+                float aspectBoost = (float) baseWidth / Math.max(1.0f, baseHeight * 0.56f);
+                effectiveCols = Math.min(124, Math.max(effectiveCols, Math.round(effectiveCols * aspectBoost)));
+            }
+            float targetCellWidth = (float) usableWidth / (float) effectiveCols;
             Paint regularPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
             if (regularFace != null) {
                 regularPaint.setTypeface(regularFace);
@@ -610,14 +1033,14 @@ public final class SurfaceHost {
                 regularPaint.setTextSize(textSize);
             }
 
+            float lineHeightRatio = (float) opts.lineHeightPercent / 100.0f;
             Paint.FontMetrics fm = regularPaint.getFontMetrics();
             float cellW = targetCellWidth;
-            int cellH = Math.max(1, (int)Math.ceil((fm.descent - fm.ascent) * 1.12f));
+            int cellH = Math.max(14, Math.round((fm.descent - fm.ascent) * lineHeightRatio));
             float baselineOffset = -fm.ascent + (cellH - (fm.descent - fm.ascent)) * 0.5f;
 
-            int cols = targetColumns;
-            int rows = usableHeight / cellH;
-            if (rows < 20) throw new IllegalStateException("display too short for selected grid");
+            int cols = effectiveCols;
+            int rows = Math.max(20, usableHeight / cellH);
             float originX = (baseWidth - cols * cellW) / 2f;
             int originY = padTop + Math.max(0, (usableHeight - rows * cellH) / 4);
 
@@ -638,24 +1061,28 @@ public final class SurfaceHost {
             Paint bgPaint = new Paint();
             bgPaint.setStyle(Paint.Style.FILL);
 
+            final boolean isOpaque = opts.bgOpacityPercent >= 100;
+            final int backdropAlpha = Math.round(255.0f * ((float) opts.bgOpacityPercent / 100.0f));
+            final int backdropArgb = (backdropAlpha << 24);
+
             System.err.println("[SurfaceHost] base=" + baseWidth + "x" + baseHeight
                     + " grid=" + cols + "x" + rows
                     + " cell=" + cellW + "x" + cellH
                     + " nerd=" + nerdSupported
-                    + " typeface=" + (regularFace != null));
+                    + " opaque=" + isOpaque);
 
-            overlay = createOpaqueTopOverlay(baseWidth, baseHeight);
+            overlay = createTopOverlay(baseWidth, baseHeight, isOpaque);
             final OverlayResources hookRef = overlay;
             Runtime.getRuntime().addShutdownHook(new Thread(hookRef::destroy));
 
             offscreen = Bitmap.createBitmap(baseWidth, baseHeight, Bitmap.Config.ARGB_8888);
             Canvas offscreenCanvas = new Canvas(offscreen);
-            offscreenCanvas.drawColor(0xFF000000);
+            offscreenCanvas.drawColor(backdropArgb, PorterDuff.Mode.SRC);
 
             Canvas initialSurface = overlay.surface.lockCanvas(null);
-            initialSurface.drawColor(0xFF000000);
+            initialSurface.drawColor(backdropArgb, PorterDuff.Mode.SRC);
             overlay.surface.unlockCanvasAndPost(initialSurface);
-            System.err.println("[SurfaceHost] BLAST overlay active");
+            System.err.println("[SurfaceHost] overlay active");
 
             System.out.println("GRID " + cols + " " + rows + " " + (nerdSupported ? "1" : "0"));
             System.out.flush();
@@ -672,6 +1099,7 @@ public final class SurfaceHost {
             int frameCount = 0;
 
             Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+            bitmapPaint.setXfermode(new android.graphics.PorterDuffXfermode(PorterDuff.Mode.SRC));
 
             while (true) {
                 try {
@@ -689,9 +1117,6 @@ public final class SurfaceHost {
                 int fullClear = in.readUnsignedByte();
                 int dirtyCount = in.readInt();
 
-                if (pktCols != cols || pktRows != rows || dirtyCount < 0 || dirtyCount > totalCells) {
-                    throw new IllegalStateException("invalid frame dimensions or cell count");
-                }
                 if (fullClear != 0) {
                     Arrays.fill(gridBg, 0xFF000000);
                     Arrays.fill(gridBold, false);
@@ -734,30 +1159,29 @@ public final class SurfaceHost {
                             && (curDisplay.width != modeWidth || curDisplay.height != modeHeight)) {
                         int newW = curDisplay.width;
                         int newH = curDisplay.height;
-                        Bitmap resized = null;
-                        try {
-                            // Allocate before changing BLAST; keep the old buffer on failure.
-                            resized = Bitmap.createBitmap(newW, newH, Bitmap.Config.ARGB_8888);
-                            invokeMethod(
-                                    overlay.blastBufferQueue,
-                                    "update",
-                                    new Class<?>[]{SurfaceControl.class, int.class, int.class, int.class},
-                                    new Object[]{overlay.surfaceControl, newW, newH, PixelFormat.RGBA_8888});
-                            Bitmap old = offscreen;
-                            offscreen = resized;
-                            resized = null;
-                            offscreenCanvas = new Canvas(offscreen);
-                            old.recycle();
-                            renderWidth = newW;
-                            renderHeight = newH;
-                            applyDisplayScaleMatrix(overlay.surfaceControl, newW, newH, newW, newH);
-                            System.err.println("[SurfaceHost] resized BLAST buffer -> " + newW + "x" + newH);
-                        } catch (Throwable resizeErr) {
-                            if (resized != null) resized.recycle();
-                            // Scale only in compositor: raster dimensions remain unchanged.
-                            System.err.println("[SurfaceHost] BLAST update fallback to setMatrix: " + resizeErr);
-                            applyDisplayScaleMatrix(
-                                    overlay.surfaceControl, renderWidth, renderHeight, newW, newH);
+                        if (overlay.blastBufferQueue != null) {
+                            Bitmap resized = null;
+                            try {
+                                resized = Bitmap.createBitmap(newW, newH, Bitmap.Config.ARGB_8888);
+                                invokeMethod(overlay.blastBufferQueue, "update",
+                                        new Class<?>[]{SurfaceControl.class, int.class, int.class, int.class},
+                                        new Object[]{overlay.surfaceControl, newW, newH, PixelFormat.RGBA_8888});
+                                Bitmap old = offscreen;
+                                offscreen = resized;
+                                resized = null;
+                                offscreenCanvas = new Canvas(offscreen);
+                                if (old != null) old.recycle();
+                                renderWidth = newW;
+                                renderHeight = newH;
+                                applyDisplayScaleMatrix(overlay.surfaceControl, newW, newH, newW, newH);
+                                System.err.println("[SurfaceHost] resized BLAST buffer -> " + newW + "x" + newH);
+                            } catch (Throwable resizeErr) {
+                                if (resized != null) resized.recycle();
+                                System.err.println("[SurfaceHost] BLAST resize fallback: " + resizeErr);
+                                applyDisplayScaleMatrix(overlay.surfaceControl, renderWidth, renderHeight, newW, newH);
+                            }
+                        } else {
+                            applyDisplayScaleMatrix(overlay.surfaceControl, renderWidth, renderHeight, newW, newH);
                         }
                         modeWidth = newW;
                         modeHeight = newH;
@@ -770,16 +1194,27 @@ public final class SurfaceHost {
                             (float) renderWidth / (float) baseWidth,
                             (float) renderHeight / (float) baseHeight);
                 }
-                offscreenCanvas.drawColor(0xFF000000);
+                offscreenCanvas.drawColor(backdropArgb, PorterDuff.Mode.SRC);
                 for (int row = 0; row < rows; row++) {
                     int py = originY + row * cellH;
                     int rowBase = row * cols;
                     for (int col = 0; col < cols; col++) {
-                        int bgColor = gridBg[rowBase + col];
+                        int idx = rowBase + col;
+                        int bgColor = gridBg[idx];
                         if (bgColor != 0xFF000000) {
+                            int span = 1;
+                            if (col + 1 < cols
+                                    && isDoubleWidthSymbol(gridSym[idx])
+                                    && gridSym[idx + 1] == null
+                                    && gridBg[idx + 1] == 0xFF000000) {
+                                span = 2;
+                            }
                             float px = originX + col * cellW;
                             bgPaint.setColor(bgColor);
-                            offscreenCanvas.drawRect(px, py, px + cellW, py + cellH, bgPaint);
+                            offscreenCanvas.drawRect(px, py, px + cellW * span, py + cellH, bgPaint);
+                            if (span == 2) {
+                                col++;
+                            }
                         }
                     }
                 }
@@ -793,7 +1228,17 @@ public final class SurfaceHost {
                             float px = originX + col * cellW;
                             Paint textPaint = gridBold[idx] ? boldPaint : regularPaint;
                             textPaint.setColor(gridFg[idx]);
-                            offscreenCanvas.drawText(symbol, px, baselineY, textPaint);
+                            float drawX = px;
+                            if (col + 1 < cols
+                                    && gridSym[idx + 1] == null
+                                    && isDoubleWidthSymbol(symbol)) {
+                                float glyphWidth = textPaint.measureText(symbol);
+                                float slotWidth = cellW * 2.0f;
+                                if (glyphWidth > 0f && glyphWidth < slotWidth) {
+                                    drawX = px + (slotWidth - glyphWidth) * 0.5f;
+                                }
+                            }
+                            offscreenCanvas.drawText(symbol, drawX, baselineY, textPaint);
                         }
                     }
                 }
@@ -803,14 +1248,14 @@ public final class SurfaceHost {
                 int surfW = surfaceCanvas.getWidth();
                 int surfH = surfaceCanvas.getHeight();
                 if (surfW == offscreen.getWidth() && surfH == offscreen.getHeight()) {
-                    surfaceCanvas.drawBitmap(offscreen, 0f, 0f, null);
+                    surfaceCanvas.drawBitmap(offscreen, 0f, 0f, bitmapPaint);
                 } else {
                     surfaceCanvas.drawBitmap(offscreen, null, new Rect(0, 0, surfW, surfH), bitmapPaint);
                 }
                 overlay.surface.unlockCanvasAndPost(surfaceCanvas);
             }
             if (frameCount > 0) {
-                overlay.fadeOut(FADE_OUT_DURATION_MS);
+                overlay.fadeOut(opts.fadeOutMs, 1.0f);
             }
             System.err.println("[SurfaceHost] exiting cleanly, frames=" + frameCount);
         } catch (Throwable err) {

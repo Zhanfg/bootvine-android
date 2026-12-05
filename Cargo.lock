@@ -31,18 +31,20 @@ dependencies = [
 
 [[package]]
 name = "bootvine-android"
-version = "0.1.2"
+version = "0.2.7-dev"
 dependencies = [
  "bootvine-screen",
  "clap",
  "ratatui-core",
  "rustix",
+ "serde",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
 name = "bootvine-screen"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "futures-core",
  "heck",

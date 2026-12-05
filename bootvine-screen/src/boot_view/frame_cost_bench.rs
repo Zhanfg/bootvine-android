@@ -1,8 +1,4 @@
 #![cfg(test)]
-#![expect(
-    clippy::print_stdout,
-    reason = "the benchmark reports its timings when run by hand"
-)]
 
 use std::{
     hint::black_box,
@@ -12,7 +8,10 @@ use std::{
 
 use ratatui_core::{backend::TestBackend, terminal::Terminal};
 
-use super::{BootProjection, BootView, project_boot, screen_render_fixtures::ryzen_origin};
+use super::{
+    BootProjection, BootView, PanelOptions, ShownPrompt, project_boot,
+    screen_render_fixtures::ryzen_origin,
+};
 use crate::{
     boot_model::{BootState, JobResult, Phase, flatten_forest},
     boot_test_fixtures::{MS, QueuedUnit, queued_boot, running, waiting},
@@ -55,6 +54,10 @@ fn crowded_boot() -> BootState {
     state
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "the benchmark reports its timings when run by hand"
+)]
 fn report_timed_draws(label: &str, mut work: impl FnMut(Duration)) {
     let mut timings: Vec<Duration> = (0..DRAW_COUNT)
         .map(|draw| {
@@ -88,7 +91,8 @@ fn draw_boot_frame(
                     glyphs: &Glyphs::default(),
                     now,
                     origin: &ryzen_origin(),
-                    password_prompt: None,
+                    password_prompt: ShownPrompt::Hidden,
+                    panels: PanelOptions::default(),
                 },
                 frame.area(),
             );

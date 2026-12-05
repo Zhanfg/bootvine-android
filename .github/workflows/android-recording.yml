@@ -1,7 +1,7 @@
 name: Android display recording
 on:
   push:
-    branches: [dev/upstream-display]
+    branches: [dev/upstream-display, dev/sync-20261205]
     paths: ['.github/workflows/android-recording.yml', 'scripts/record-android-preview.sh', 'fixtures/recording/**', 'android-surface-host/src/**', 'bootvine-android/src/**', 'bootvine-screen/src/**']
   workflow_dispatch:
 permissions:
@@ -38,15 +38,12 @@ jobs:
           rustup target add x86_64-linux-android
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android35-clang"
           cargo build --locked --release -p bootvine-android --target x86_64-linux-android
-          mkdir -p target/recording/classes target/recording/module/bin target/recording/module/fonts
-          javac --release 11 -cp "$ANDROID_HOME/platforms/android-36/android.jar" -d target/recording/classes android-surface-host/src/bootvine/*.java
-          mapfile -t classes < <(find target/recording/classes -name '*.class')
-          "$ANDROID_HOME/build-tools/36.0.0/d8" --min-api 33 --lib "$ANDROID_HOME/platforms/android-36/android.jar" --output target/recording/module/bin/bootvine-surface.jar "${classes[@]}"
+          bash scripts/prepare-ci-assets.sh
+          mkdir -p target/recording/module/bin target/recording/module/fonts
           cp target/x86_64-linux-android/release/bootvine-android target/recording/module/bin/
+          cp target/surface-host/bootvine-surface.jar target/recording/module/bin/
           cp packaging/ksu-module/fonts/bootvine-mono.ttf target/recording/module/fonts/
-          cp packaging/ksu-module/{config.toml,display-columns.conf} target/recording/module/
-      - name: Install video validation tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          cp packaging/ksu-module/config.toml target/recording/module/
       - name: Install video verification tool
         run: |
           sudo apt-get update

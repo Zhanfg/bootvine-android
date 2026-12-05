@@ -1,9 +1,9 @@
-# Android evidence model (experimental)
+# Supplemental Android evidence
 
-Mountless upstream SurfaceControl is retained. The original BootView dependency-tree presentation, header, failure panel and timeline are restored. Android-specific evidence drives stable category and module/script nesting, not Linux-style inferred success or invented durations. Group nesting is organizational unless a dependency is verified. There is no automatic rotation. Preview runs at 1x and holds the final screen for at least five seconds. Six lanes distinguish KernelSU core, ordinary module scripts, KPM, LSPosed/Vector, SystemUI and Android init/framework. FOUND is inventory only; START is an attempt; SEEN is an observation, not readiness; OK is explicit success; FAIL is an explicit fault; SKIP is explicit skip. Missing evidence stays UNKNOWN. Process-scoped LSP events include PID. The screen is bounded; dump-text includes all retained structured evidence (not raw logs). No script wrapping, KPM loading, system partition change or policy modification.
-
-Sources: https://github.com/tiann/KernelSU/blob/main/userspace/ksud/src/module.rs ; https://github.com/JingMatrix/Vector/issues/1061 ; https://github.com/bmax121/KernelPatch ; AOSP init and logcat. KPM parses named attempts and upstream KernelPatch load_module_ex/load_module result markers; other forks need device fixtures. It deliberately drops module arguments. The live structured report is written to /dev/bootvine-evidence.txt (RAM, root-readable) once per second and at exit. No claim of complete coverage. Early events inaccessible to the module, missing logger output, and failures after overlay exit cannot be diagnosed by the live screen. ColorOS 17 fixtures and device validation are required. Ordinary module installation does not prove scripts ran. No active probing or writes to other modules.
-
-Build note: the uploaded upstream snapshot does not include its original Clippy disallowed-method configuration. Until it is recovered, the packaging command allows only unfulfilled_lint_expectations while other warnings remain errors. All workspace unit tests remain enabled. Observed paired start/result intervals are reported separately from absolute boot timestamps.
-
-Live final frame uses the normal configured hold (minimum two seconds); if faults were observed, at least five seconds, subject to the hard runtime limit. Explicit framework timing durations feed the original timeline even when a start line was unavailable.
+See [upstream integration](UPSTREAM_SYNC_20261205.md). The new upstream tree,
+report and provenance inspector are retained. Our supplemental observed Root/UI
+tree and structured /dev/bootvine-evidence.txt avoid treating installed scripts
+or ambiguous events as confirmed success. The report is included in the WebUI
+diagnostic export. Unknown events and unsupported vendor formats remain
+unconfirmed. The original upstream stage estimates are labeled in the upstream
+report, not certified measurements. This is a mountless overlay.
