@@ -1,0 +1,1 @@
+Synthetic, non-device boot event fixture for actual Android SurfaceHost rendering. Not a recording of a real ColorOS boot, not a KernelSU integration test. All event names, timing, and failures are demonstration data. The video is captured from an AOSP emulator after boot while replaying the fixture.

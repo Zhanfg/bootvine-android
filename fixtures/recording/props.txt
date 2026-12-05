@@ -1,0 +1,3 @@
+[ro.product.model]: [DEMO REPLAY]
+[ro.build.version.release]: [16]
+[ro.product.device]: [synthetic]

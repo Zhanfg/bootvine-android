@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:$PATH"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT"
+
+VERSION="$(grep -E '^version=' packaging/ksu-module/module.prop | head -n 1 | cut -d= -f2 | tr -d '\r[:space:]')"
+if [ -z "$VERSION" ]; then
+  echo "Missing module version" >&2
+  exit 1
+fi
+VERSION_CODE="$(grep -E '^versionCode=' packaging/ksu-module/module.prop | head -n 1 | cut -d= -f2 | tr -d '\r[:space:]')"
+if ! printf '%s' "$VERSION_CODE" | grep -Eq '^[0-9]+$'; then
+  echo "Invalid module versionCode" >&2
+  exit 1
+fi
+
+if [[ "$REPO_ROOT" == /mnt/* ]]; then
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/bootvine-android-target}"
+else
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+fi
+mkdir -p "$CARGO_TARGET_DIR"
+
+cargo clippy -p bootvine-screen -p bootvine-android --all-targets -- -D warnings
+cargo test -p bootvine-screen -p bootvine-android
+
+SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+if [ -z "$SDK_ROOT" ] && command -v cmd.exe >/dev/null 2>&1; then
+  WIN_LOCALAPPDATA="$(cmd.exe /c "echo %LOCALAPPDATA%" 2>/dev/null | tr -d '\r')"
+  if [ -n "$WIN_LOCALAPPDATA" ]; then
+    SDK_ROOT="$(wslpath -u "$WIN_LOCALAPPDATA")/Android/Sdk"
+  fi
+fi
+
+NDK_VERSION="${ANDROID_NDK_VERSION:-28.2.13676358}"
+NDK_ROOT="${ANDROID_NDK_ROOT:-$SDK_ROOT/ndk/$NDK_VERSION}"
+if [ -d "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64" ]; then
+  NDK_LLVM="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64"
+else
+  NDK_LLVM="$NDK_ROOT/toolchains/llvm/prebuilt/windows-x86_64"
+fi
+SYSROOT="$NDK_LLVM/sysroot"
+
+if [ -x "$NDK_LLVM/bin/clang" ]; then
+  CLANG_BIN="$NDK_LLVM/bin/clang"
+else
+  CLANG_BIN="${CLANG_BIN:-$(find "$HOME/kernel-build" -maxdepth 4 -path '*/clang*/bin/clang' -type f 2>/dev/null | head -n 1)}"
+fi
+if [ -z "$CLANG_BIN" ] || [ ! -x "$CLANG_BIN" ]; then
+  echo "error: host Linux clang binary not found; set CLANG_BIN or install Linux NDK" >&2
+  exit 1
+fi
+CLANG_DIR="$(dirname "$CLANG_BIN")"
+CLANG_RES_LINUX="$(find "$NDK_LLVM/lib/clang" -maxdepth 3 -type d -name 'linux' | head -n 1)"
+
+WRAP_DIR="$(mktemp -d /tmp/bootvine-android-linker.XXXXXX)"
+STAGE_BASE="$(mktemp -d /tmp/bootvine-module-base.XXXXXX)"
+trap 'rm -rf "$WRAP_DIR" "$STAGE_BASE"' EXIT
+
+printf 'INPUT(-lunwind)\n' > "$WRAP_DIR/libgcc.a"
+INSTALLED_TARGETS="$(rustup target list --installed 2>/dev/null || true)"
+
+resolve_target_api() {
+  local sysroot_subdir="$1"
+  local api=29
+  if [ ! -d "$SYSROOT/usr/lib/$sysroot_subdir/$api" ]; then
+    for candidate_api in 30 31 33 34 35; do
+      if [ -d "$SYSROOT/usr/lib/$sysroot_subdir/$candidate_api" ]; then
+        api="$candidate_api"
+        break
+      fi
+    done
+  fi
+  echo "$api"
+}
+
+build_android_target() {
+  local abi_label="$1"
+  local rust_target="$2"
+  local clang_prefix="$3"
+  local sysroot_subdir="$4"
+  local clang_res_subdir="$5"
+  local extra_ldflags="$6"
+  local cargo_linker_var="$7"
+
+  local target_api
+  target_api="$(resolve_target_api "$sysroot_subdir")"
+  local clang_triple="${clang_prefix}${target_api}"
+  local wrapper_bin="$WRAP_DIR/${clang_triple}-clang"
+
+  echo "==> Compiling $abi_label ($rust_target) against Bionic API $target_api (Android 10–17)..."
+  cat > "$wrapper_bin" <<EOF
+#!/usr/bin/env bash
+exec "$CLANG_BIN" \\
+  --target=${clang_triple} \\
+  --sysroot="$SYSROOT" \\
+  -fuse-ld="$CLANG_DIR/ld.lld" \\
+  ${extra_ldflags} \\
+  -B"$SYSROOT/usr/lib/${sysroot_subdir}/${target_api}" \\
+  -L"$SYSROOT/usr/lib/${sysroot_subdir}/${target_api}" \\
+  -L"$SYSROOT/usr/lib/${sysroot_subdir}" \\
+  -L"$CLANG_RES_LINUX/${clang_res_subdir}" \\
+  -L"$CLANG_RES_LINUX" \\
+  -L"$WRAP_DIR" \\
+  "\$@"
+EOF
+  chmod +x "$wrapper_bin"
+
+  if printf '%s\n' "$INSTALLED_TARGETS" | grep -qx "$rust_target"; then
+    env "${cargo_linker_var}=${wrapper_bin}" \
+      cargo build --release -p bootvine-android --target "$rust_target"
+  else
+    env "${cargo_linker_var}=${wrapper_bin}" \
+      cargo build --release -Z build-std=std,panic_abort -p bootvine-android --target "$rust_target"
+  fi
+
+  file "$CARGO_TARGET_DIR/$rust_target/release/bootvine-android"
+}
+
+build_android_target "arm64-v8a"   "aarch64-linux-android"   "aarch64-linux-android"     "aarch64-linux-android" "aarch64" "-Wl,-z,max-page-size=16384" "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+build_android_target "armeabi-v7a" "armv7-linux-androideabi" "armv7a-linux-androideabi"  "arm-linux-androideabi" "arm"     ""                           "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER"
+build_android_target "x86_64"      "x86_64-linux-android"    "x86_64-linux-android"      "x86_64-linux-android"  "x86_64"  "-Wl,-z,max-page-size=16384" "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER"
+build_android_target "x86"         "i686-linux-android"      "i686-linux-android"        "i686-linux-android"    "i386"    ""                           "CARGO_TARGET_I686_LINUX_ANDROID_LINKER"
+
+echo "==> [3/4] Preparing common mountless module template (with WebUI)..."
+mkdir -p "$STAGE_BASE/bin" "$STAGE_BASE/fonts" "$STAGE_BASE/webroot" "$STAGE_BASE/META-INF/com/google/android"
+
+cp packaging/ksu-module/module.prop "$STAGE_BASE/module.prop"
+cp packaging/ksu-module/config.toml "$STAGE_BASE/config.toml"
+cp packaging/ksu-module/customize.sh "$STAGE_BASE/customize.sh"
+cp packaging/ksu-module/post-fs-data.sh "$STAGE_BASE/post-fs-data.sh"
+cp packaging/ksu-module/action.sh "$STAGE_BASE/action.sh"
+cp -a packaging/ksu-module/webroot/. "$STAGE_BASE/webroot/"
+cp packaging/ksu-module/META-INF/com/google/android/update-binary "$STAGE_BASE/META-INF/com/google/android/update-binary"
+cp packaging/ksu-module/META-INF/com/google/android/updater-script "$STAGE_BASE/META-INF/com/google/android/updater-script"
+: > "$STAGE_BASE/skip_mount"
+
+for f in \
+  "$STAGE_BASE/module.prop" \
+  "$STAGE_BASE/config.toml" \
+  "$STAGE_BASE/customize.sh" \
+  "$STAGE_BASE/post-fs-data.sh" \
+  "$STAGE_BASE/action.sh" \
+  "$STAGE_BASE/META-INF/com/google/android/update-binary" \
+  "$STAGE_BASE/META-INF/com/google/android/updater-script"; do
+  sed -i 's/\r$//' "$f"
+done
+find "$STAGE_BASE/webroot" -type f \( -name '*.html' -o -name '*.css' -o -name '*.js' \) -exec sed -i 's/\r$//' {} +
+
+if [[ "${STRIP_WEBUI_DEMO:-${GITHUB_ACTIONS:-false}}" == "true" || "${STRIP_WEBUI_DEMO:-0}" == "1" ]]; then
+  echo "==> Stripping browser demo code from staged WebUI (CI / production package)..."
+  python3 "$SCRIPT_DIR/strip-webui-demo.py" "$STAGE_BASE/webroot"
+fi
+
+if [ ! -s "packaging/ksu-module/fonts/bootvine-mono.ttf" ]; then
+  SKIP_SURFACE_HOST_BUILD=1 bash "$SCRIPT_DIR/prepare-ci-assets.sh"
+fi
+if [ ! -s "target/surface-host/bootvine-surface.jar" ]; then
+  ANDROID_SDK_ROOT="$SDK_ROOT" bash "$SCRIPT_DIR/prepare-ci-assets.sh"
+fi
+
+cp target/surface-host/bootvine-surface.jar "$STAGE_BASE/bin/bootvine-surface.jar"
+cp packaging/ksu-module/fonts/bootvine-mono.ttf "$STAGE_BASE/fonts/bootvine-mono.ttf"
+chmod 0755 "$STAGE_BASE/post-fs-data.sh" "$STAGE_BASE/action.sh" "$STAGE_BASE/customize.sh"
+
+mkdir -p "$REPO_ROOT/dist"
+
+package_single_abi() {
+  local abi_suffix="$1"
+  local ksu_arch="$2"
+  local rust_target="$3"
+  local pkg_stage
+  pkg_stage="$(mktemp -d "/tmp/bootvine-pkg-${abi_suffix}.XXXXXX")"
+
+  cp -a "$STAGE_BASE/." "$pkg_stage/"
+  cp "$CARGO_TARGET_DIR/$rust_target/release/bootvine-android" "$pkg_stage/bin/bootvine-android"
+  printf '%s\n' "$ksu_arch" > "$pkg_stage/bin/target_arch"
+  chmod 0755 "$pkg_stage/bin/bootvine-android"
+
+  local zip_name="bootvine-android-${VERSION}-${abi_suffix}.zip"
+  local out_zip="$REPO_ROOT/dist/$zip_name"
+  rm -f "$out_zip" "$out_zip.sha256"
+  (cd "$pkg_stage" && zip -q -r -9 "$out_zip" .)
+  (cd "$REPO_ROOT/dist" && sha256sum "$zip_name" > "${zip_name}.sha256")
+  rm -rf "$pkg_stage"
+  ls -lh "$out_zip"
+  cat "$out_zip.sha256"
+}
+
+package_universal() {
+  local pkg_stage
+  pkg_stage="$(mktemp -d /tmp/bootvine-pkg-universal.XXXXXX)"
+  cp -a "$STAGE_BASE/." "$pkg_stage/"
+
+  mkdir -p "$pkg_stage/bin/arm64" "$pkg_stage/bin/arm" "$pkg_stage/bin/x64" "$pkg_stage/bin/x86"
+  cp "$CARGO_TARGET_DIR/aarch64-linux-android/release/bootvine-android"   "$pkg_stage/bin/arm64/bootvine-android"
+  cp "$CARGO_TARGET_DIR/armv7-linux-androideabi/release/bootvine-android" "$pkg_stage/bin/arm/bootvine-android"
+  cp "$CARGO_TARGET_DIR/x86_64-linux-android/release/bootvine-android"    "$pkg_stage/bin/x64/bootvine-android"
+  cp "$CARGO_TARGET_DIR/i686-linux-android/release/bootvine-android"      "$pkg_stage/bin/x86/bootvine-android"
+  chmod 0755 \
+    "$pkg_stage/bin/arm64/bootvine-android" \
+    "$pkg_stage/bin/arm/bootvine-android" \
+    "$pkg_stage/bin/x64/bootvine-android" \
+    "$pkg_stage/bin/x86/bootvine-android"
+
+  local zip_name="bootvine-android-${VERSION}-universal.zip"
+  local out_zip="$REPO_ROOT/dist/$zip_name"
+  rm -f "$out_zip" "$out_zip.sha256"
+  (cd "$pkg_stage" && zip -q -r -9 "$out_zip" .)
+  (cd "$REPO_ROOT/dist" && sha256sum "$zip_name" > "${zip_name}.sha256")
+  rm -rf "$pkg_stage"
+  ls -lh "$out_zip"
+  cat "$out_zip.sha256"
+}
+
+package_single_abi "arm64-v8a"   "arm64" "aarch64-linux-android"
+if [[ "${1:-}" == "--local-test" ]]; then
+  package_universal
+  exit 0
+fi
+package_single_abi "armeabi-v7a" "arm"   "armv7-linux-androideabi"
+package_single_abi "x86_64"      "x64"   "x86_64-linux-android"
+package_single_abi "x86"         "x86"   "i686-linux-android"
+package_universal
+
+SAFE_VERSION="$(printf '%s' "$VERSION" | sed -E 's/[^A-Za-z0-9._-]+/_/g; s/^[._-]+//; s/[._-]+$//' | cut -c1-64)"
+[ -z "$SAFE_VERSION" ] && SAFE_VERSION="unknown"
+RELEASE_ASSET_NAME="bootvine-${VERSION_CODE}-${SAFE_VERSION}.zip"
+
+cat > "$REPO_ROOT/dist/update.json" <<EOF
+{
+  "version": "${VERSION}",
+  "versionCode": ${VERSION_CODE},
+  "zipUrl": "https://github.com/HoneyWhiteCloud/Bootvine-for-Android/releases/download/${VERSION}/${RELEASE_ASSET_NAME}",
+  "changelog": "https://raw.githubusercontent.com/HoneyWhiteCloud/Bootvine-for-Android/main/CHANGELOG.md"
+}
+EOF
+if [[ "${1:-}" == "--sync-update-json" ]]; then
+  cp "$REPO_ROOT/dist/update.json" "$REPO_ROOT/update.json"
+fi

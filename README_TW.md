@@ -1,0 +1,27 @@
+# Bootvine for Android
+
+[![CI](https://github.com/HoneyWhiteCloud/Bootvine-for-Android/actions/workflows/ci.yml/badge.svg)](https://github.com/HoneyWhiteCloud/Bootvine-for-Android/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/HoneyWhiteCloud/Bootvine-for-Android?include_prereleases&label=Release)](https://github.com/HoneyWhiteCloud/Bootvine-for-Android/releases)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](./LICENSE)
+
+**語言 / Language**: [简体中文](./README.md) | **繁體中文 (臺灣)** | [English](./README_EN.md)
+
+> 本專案改寫並移植自 Linux（`systemd` / `OpenRC`）結構化開機相依樹視覺化工具 **[bootvine](https://codeberg.org/wvhulle/bootvine#bootvine)**（`https://codeberg.org/wvhulle/bootvine#bootvine`），針對 **Android 10–17（GKI 2.0 / KernelSU / BakaSU / SukiSU / APatch / Magisk）** 環境重新打造多廠牌事件擷取、三段式自適應相依樹合成、`SurfaceFlinger` 原生畫布宿主，以及 **Material Design 3 莫內（Monet）動態取色 WebUI**。
+
+不同於傳統將 `logcat` / `dmesg` 文字逐行洗版輸出的開機紀錄工具（例如 `LiveBoot`），**Bootvine for Android** 延續了上游 `bootvine-screen` 終端機狀態機架構，在 Android `SurfaceFlinger` 最頂層建立純黑（`#000000` OLED 真黑，亦可調整半透明遮罩）畫布取代原廠開機動畫，即時呈現**雙階段啟動里程碑、動態摺疊的有向等待服務樹（Waiting Tree）、異常結束診斷面板（Failure Panel）以及底部最慢任務耗時時間軸（Timeline）**。
+
+**文件導覽**：[文件總覽](./docs/README.md) · [核心特色與架構](./docs/ARCHITECTURE.md) · [相容性與核心設定](./docs/COMPATIBILITY.md) · [安裝、WebUI 與救磚指南](./docs/USAGE.md) · [原始碼編譯](./docs/BUILD.md) · [除錯手冊](./docs/DEBUGGING.md) · [治理與發版](./docs/GOVERNANCE.md) · [更新紀錄](./CHANGELOG.md)
+
+---
+
+## 參考畫面展示
+
+| 冷啟動雙階段相依樹畫布 | MD3 莫內 WebUI · 相容性看板 | MD3 莫內 WebUI · 畫布與主題 |
+| :---: | :---: | :---: |
+| <img src="./docs/assets/boot-canvas.png" width="268" alt="Bootvine 冷啟動雙階段相依樹畫布" /><br/><sub>OLED 真黑頂層畫布 · 動態摺疊等待樹 · 慢速任務時間軸</sub> | <img src="./docs/assets/webui-compat.png" width="268" alt="MD3 莫內 WebUI 相容性檢測看板" /><br/><sub>深色莫內 · 三段執行規格評估 · 13 項系統與核心探針</sub> | <img src="./docs/assets/webui-themes.png" width="268" alt="MD3 莫內 WebUI 主題與畫布參數微調" /><br/><sub>淺色莫內 · 桌布動態取色與 7 組預設集 · 安全邊距微調</sub> |
+
+<p align="center">
+  <img src="./docs/assets/webui-workbench.png" width="844" alt="Bootvine 摺疊機與平板寬螢幕雙欄工作台" />
+  <br />
+  <sub>摺疊機 / 平板寬螢幕雙欄工作台 · 側邊懸浮膠囊導覽列 · 多欄服務樹與比例甘特圖即時連動</sub>
+</p>

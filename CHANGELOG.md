@@ -1,0 +1,85 @@
+# Changelog / 更新日志
+
+## v0.2.6
+
+### 新增特性与体验升级 / Highlights & UX Upgrades
+- **「莫奈取色（Monet Auto）」开机画布动态配色（`theme = "monet"`）**：`bootvine-android` 在冷启动与桌面预览阶段直接读取系统安全配置（兼容明文 XML 与 Android 12+ `ABX0` 二进制格式的 `settings_secure.xml` 及 `settings` 回退）提取设备壁纸莫奈种子色，配合 `config.toml` 的 `monet-seed` 兜底，自动推导高对比度 OLED 专属色板。
+- **Material 3 Expressive 悬浮胶囊导航与宽屏双栏工作台**：重构为 `100dvh` 零重排 `Scaffold` 架构与临界阻尼空间弹簧共享轴过渡；移动端采用底部居中毛玻璃悬浮跑道胶囊，宽屏/平板/折叠屏（`>=768px` / `>=840px`）自动切换左侧纵向悬浮胶囊 `NavigationRail` 与等高双栏工作台（完整呈现四列服务等待树、异常诊断面板与按比例缩放的慢任务甘特图）。
+- **MD3 启动加载动画、5 秒超时救援与一键导出诊断日志**：新增首屏零闪烁 MD3 圆环加载等待机制，后台探针未就绪时自动轮询等待；若超过 5 秒未就绪则继续展示动画并平滑弹出救援卡片，支持**一键导出完整诊断日志包**（拉起系统文件管理器选择保存路径）与直达 GitHub Issue 反馈（日志配置页同步新增导出日志与仓库主页快捷入口）。
+- **CI 生产包自动剔除演示代码与模块化文档重构**：新增 `scripts/strip-webui-demo.py` 在 GitHub Actions 打包阶段自动剥离浏览器 Live Server 专属演示数据并精简前端体积（本地开发与编译不受影响）；精简三语首页 README 并新增真机引擎程序化高分屏参考展示图，将架构、兼容性、使用救砖、编译与全场景调试手册归档至 `docs/`。
+- **Monet Boot Canvas, M3 Floating Dock & Diagnostic Export (EN)**: Added dynamic Monet boot canvas palette (`theme = "monet"` / `monet-seed`) via Stage 1 `settings_secure.xml` (`ABX0`/XML) extraction; redesigned WebUI with a zero-reflow `100dvh` M3 `Scaffold`, floating frosted capsule navigation dock, and wide two-pane Gantt workbench; added an MD3 startup readiness loader with 5s timeout rescue, system file-picker diagnostic log export, and CI-time demo code stripping (`scripts/strip-webui-demo.py`), alongside streamlined READMEs and modular `docs/` guides (including `docs/DEBUGGING.md`).
+
+---
+
+## v0.2.6-rc.2
+
+### 界面与交互升级 / UI & UX Refinements
+- **导航栏升级为 Material 3 Expressive 悬浮胶囊栏（Floating Capsule Dock）**：移除贴边通栏样式，移动端（`<768px`）改为底部居中悬浮跑道胶囊，宽屏/平板/桌面端（`>=768px`）改为左侧垂直居中的紧凑纵向悬浮胶囊（移除通高侧栏背景墙与分割线，顶栏与双栏工作台像素级对齐）；叠加毛玻璃背景模糊（`backdrop-filter`）、深浅双模式分层阴影与 `1px` 半透明轮廓线。
+- **同心圆角选中胶囊与全胶囊触控水波纹**：子标签项采用严格同心圆角（`R_outer = R_inner + 6px`）均匀贴合外胶囊弧度，保留弹簧展开动效并将有界 MD3 水波纹扩展至整颗子胶囊。
+- **Floating Capsule Navigation Dock (EN)**: Transformed `.md-nav-bar` from an edge-to-edge bar into a Material 3 Expressive floating stadium capsule (centered horizontal dock on `<768px` and floating vertical dock on `>=768px` with pixel-aligned top bar and workspace), featuring frosted backdrop blur, concentric active pills (`R_outer = R_inner + 6px`), and full-pill MD3 touch ripples.
+
+---
+
+## v0.2.6-rc.1
+
+### 新增特性与体验升级 / Highlights & UX Upgrades
+- **新增「莫奈取色（Monet Auto）」开机画布动态配色（`theme = "monet"`）**：`bootvine-android` 在 Stage 1 冷启动与桌面预览阶段直接读取系统安全配置（兼容明文 XML 与 Android 12+ `ABX0` 二进制格式的 `settings_secure.xml` 及 `settings` 回退）提取设备壁纸莫奈种子色，配合 `config.toml` 的 `monet-seed` 兜底，更换壁纸后无需重开 WebUI 即可在下次开机自动生成高对比度 OLED 专属色板（含主副色阶推导与完成/运行/报错语义色相和谐偏移）；WebUI 画布主题栏同步新增实时三色环芯片与 `#RRGGBB` 徽章联动。
+- **重构 Android Material 3 原生级页面切换动效与零延迟触控响应**：WebUI 升级为 `100dvh` 独立滚动 `Scaffold` 架构，四大页面常驻预挂载（切换零 DOM 重排），消除点击后数百毫秒的首帧延迟；引入 Jetpack Compose M3 临界阻尼空间弹簧曲线（`linear(...)`）、GPU 合成层共享轴过渡（窄屏水平 X 轴 / 宽屏侧栏垂直 Y 轴）、半途连点平滑接力与有界触控水波纹（MD3 Ripple）。
+- **宽屏 / 平板 / 折叠屏自适应布局与全量 TUI 预览面板**：`>=768px` 自动切换左侧固定 MD3 `NavigationRail` 侧边导航栏与右上角悬浮外观气泡面板；`>=840px` 四大标签页全面采用双栏卡片工作台，左侧预览完整还原 `bootvine-screen` 多列服务树、异常诊断面板、按比例缩放的慢任务甘特图（含阶段分界虚线）与汇总底栏，并通过弹性间距与右侧设置栏自动等高对齐。
+- **界面细节打磨与简/繁/英三语词条同步**：画布预览卡片新增「仅供配色参考，非实际预览效果」副标题注记；精简顶栏 `.app-subtitle` 运行版本展示，移除冗余括号英文标注，完整同步简中、繁中、英文国际化翻译。
+- **Monet Boot Canvas & Responsive MD3 WebUI (EN)**: Added dynamic Monet boot canvas theme (`theme = "monet"` / `monet-seed`) with zero-blocking Stage 1 `settings_secure.xml` (`ABX0`/XML) seed extraction and hue-harmonized OLED palette generation; upgraded WebUI to a zero-reflow `100dvh` Material 3 `Scaffold` with critically-damped spring Shared-Axis X/Y transitions and MD3 ripples; added wide-screen `NavigationRail` + two-pane workbench with full proportional Gantt TUI preview, equal-height card alignment, preview reference subtitle, and cleaner localized `.app-subtitle` tier labels.
+
+---
+
+## v0.2.5
+
+### Highlights / 更新内容
+- feat(ksu-module): adapt metadata and immutable release workflow for KernelSU Modules (da96088)
+- ci(update): sign manifest sync commits via GraphQL API and bump update.json to v0.2.4 (81d1771)
+
+---
+
+## v0.2.4
+
+### 修复与改进 / Bug Fixes & Improvements
+- **修复 HyperOS 4.0 / KernelSU-Next 等环境下因 `getprop` 隐私拦截返回 `Android 6.0.1 (SDK 21)` 导致刷入预检失败的问题（#5）**：新增多源 SDK 判定链（`BOOTVINE_INSTALLER_API`、直读 `/system/build.prop`、`ro.system.build.version.sdk`、`ro.build.version.sdk`）与 `sdk_diagnostics` 溯源日志，优先采信有效 `SDK >= 29` 读值；同时按 `odm -> vendor -> product -> system` 优先级补齐 Treble 分区 `build.prop` 兜底与逐行 UTF-8 容错解码，过滤 `missi` / `qssi` 等共享镜像占位名并准确还原真实机型代号（如 `haotian`）与完整 HyperOS 版本号。
+- **加固安装器探针异常处理与 WebUI 诊断展示**：`customize.sh` 明确区分探针异常退出码与硬性依赖不足，采用临时文件校验后原子写入 `compat-report.json`；`probe-json` 补齐标准输出刷写校验与动态模块版本号同步，移除 WebUI 前端 `sdk_int || 36` 硬编码回退误判，并在 `SurfaceHost` 补齐 SDK 兜底。
+- **工程化 CI/CD 流水线、仓库瘦身与三语文档完善**：将 `2.57 MB` Nerd Font 字体改为构建期按需拉取缓存（`prepare-ci-assets.sh`），新增多架构交叉编译与 `16KB` 页对齐门禁（`ci.yml`）、标签驱动自动发版与 `update.json` 回写工作流（`release.yml` / `sync-update-json.yml`）、臺灣繁體中文说明（`README_TW.md`）、Issue/PR 模板、项目治理指南（`docs/GOVERNANCE.md`）及卡开机救砖恢复文档。
+- **Installer Probe & CI/CD (EN)**: Resolved false `Android 6.0.1 (SDK 21)` pre-install failures under HyperOS privacy masking / KernelSU-Next (#5) via multi-source SDK & hardware-first (`odm`/`vendor`) partition `build.prop` fallback (filtering shared-image placeholders like `missi`), hardened `customize.sh` / `probe-json` error handling, added Traditional Chinese (`README_TW.md`), and introduced multi-ABI CI (`16KB` alignment verification) + automated release workflows.
+
+---
+
+## v0.2.3
+
+### 修复与改进 / Bug Fixes & Improvements
+- **修复 Android 10（SDK 29）冷启动无法显示开机动画树的问题**：`wait_for_surfaceflinger_ready` 现同时识别 `/apex/com.android.art`、`/apex/com.android.runtime` 及 `/system/lib*/libart.so` 就绪状态，解决 Android 10 冷启动超时退出问题。
+- **修复虚拟化与跨代 HAL 容器环境（如 AndVM）冷启动 `gralloc-mapper` 崩溃**：按架构自动匹配 `app_process64` / `app_process32`，并从 `init.zygote*.rc`、`init.environ.rc` 自动提取校验 `LD_PRELOAD`、`LD_LIBRARY_PATH`、`BOOTCLASSPATH` 与 `ANDROID_*_ROOT`，补齐 64/32 位 `i18n` / `art` / `runtime` JNI 库路径。
+- **补齐 Android 10–13 原生 `SurfaceControl` DisplayToken 与动态分辨率反射**：新增 Android 12–13 `getDynamicDisplayInfo(IBinder)` 与 Android 10 `getDisplayConfigs` / `getActiveConfig` 原生反射分支，加快冷启动首帧上屏速度，并在启用 BLAST 图层前预检 `BLASTBufferQueue` 完整性。
+- **Engine & Compatibility (EN)**: Fixed Android 10 cold-boot readiness checks (`com.android.runtime`), resolved `gralloc-mapper` / `libandroidicu.so` early-boot crashes in virtualized/containerized environments, and added native Android 10–13 `SurfaceControl` display token & resolution reflection.
+
+---
+
+## v0.2.2
+
+### 新增特性与修复 / Highlights & Bug Fixes
+- **兼容 Android 17（SDK 37）与 16KB 页大小（`ps16k`）**：`SurfaceHost` 自动回退至 `BLASTBufferQueue(String, boolean)` + `update(...)` 两步初始化（感谢 `@xrh0905` 在 #3 / #4 贡献）；64 位守护进程默认启用 `16KB` 页大小对齐链接。
+- **新增多架构直装包与四合一通用包**：提供 `arm64-v8a`、`armeabi-v7a`、`x86_64`、`x86` 独立包与 `universal` 四合一通用刷入包，支持 32/64 位 `SurfaceHost` 动态寻址。
+- **Multi-ABI & Android 17 (EN)**: Added two-step `BLASTBufferQueue` fallback for Android 17, 16KB page-size alignment, and prebuilt `arm64-v8a` / `armeabi-v7a` / `x86_64` / `x86` / `universal` flashable ZIPs.
+
+---
+
+## v0.2.1
+
+### 修复与改进 / Bug Fixes & Improvements
+- **修复中文等双宽字符（CJK）背景断裂与偏移问题**：`SurfaceHost` 支持跨两格连续绘制胶囊底色并水平居中对齐双宽字形（感谢 `@GlassFoxowo` 在 #1 贡献）。
+- **修复 WebUI 多行命令输出截断**：优先调用标准三参数异步桥接 `ksu.exec(cmd, "{}", callback)` 并增强多行 JSON 容错提取（感谢 `@GlassFoxowo` 在 #2 贡献）。
+- **工程配置完善**：补全 `.clippy.toml`、`.gitignore` 与 `.gitattributes`（强制脚本 `LF` 换行符），同步版本号至 `v0.2.1`（`versionCode=210`）。
+
+---
+
+## v0.2.0
+
+### 更新亮点 / Highlights
+- **Material Design 3 莫奈动态取色 WebUI & 三语支持**：内置离线 WebUI，支持提取系统壁纸主色生成 MD3 色板、简/繁/英语言自动跟随与切换、兼容性检测看板与全参数可视化调节。
+- **安装前期依赖预检与三档无感降级**：刷入前自动扫描环境并评估【完整版 / 进阶版 / 基础版】，支持 30 秒音量键交互确认（覆盖升级自动保留 `config.toml`）。
+- **多品牌探针与直屏优化**：支持一加/OPPO/Realme `/proc/phoenix`、MTK/小米/vivo/荣耀 `/proc/bootprof`、高通 `boot_kpi` 与通用 AOSP `boot_progress_*` 探针，直屏手机默认启用精简双列树布局。

@@ -1,0 +1,10 @@
+<6>[ 0.350] KernelSU: Initialized with driver version: 35285, full_version: demo
+<14>[ 0.400] init: init first stage started!
+<14>[ 0.900] init: init second stage started!
+<6>[ 1.500] loading kpm: example_patch
+<6>[ 3.000] [+] KP I load_module_ex: [example_patch] failed with [] error: -22, try exit ...
+<6>[ 3.500] KernelSU: hook_manager: escape to root for init executing ksud: 1234
+<14>[ 4.000] init: starting service 'surfaceflinger'...
+<14>[ 4.500] init: ... started service 'surfaceflinger' has pid 123
+<14>[ 5.000] init: starting service 'zygote'...
+<14>[ 5.500] init: ... started service 'zygote' has pid 456
